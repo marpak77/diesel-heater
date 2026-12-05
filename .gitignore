@@ -1,0 +1,21 @@
+# ESP-IDF
+build/
+sdkconfig.old
+managed_components/
+
+# PlatformIO
+.pio/
+.vscode/*
+!.vscode/extensions.json
+
+# KiCad
+*-backups/
+*.lck
+fp-info-cache
+*.kicad_prl
+
+# Logs and OS files
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
