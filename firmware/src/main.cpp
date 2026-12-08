@@ -1,7 +1,8 @@
 // ESP Diesel Heater, Phase 1 test firmware: listen only.
 //
 // - Reads the AHT10 (temperature, humidity).
-// - Joins Wi-Fi if include/secrets.h exists (see secrets.example.h).
+// - Joins Wi-Fi and publishes to Home Assistant over MQTT discovery, plus a status
+//   page at http://diesel-heater.local/ (settings in include/secrets.h, see net.cpp).
 // - Sniffs the heater's BLUE wire on GPIO3 (UART1 RX only, TX never configured)
 //   and prints every burst of bytes as hex, split by idle gaps.
 //
@@ -14,18 +15,11 @@
 //   i          I2C scan (finds the AHT10, also tries SDA/SCL swapped)
 
 #include <Arduino.h>
-#include <WiFi.h>
 #include <Wire.h>
 
 #include "aht10.h"
+#include "net.h"
 #include "pins.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#define HAVE_WIFI 1
-#else
-#define HAVE_WIFI 0
-#endif
 
 namespace {
 
@@ -57,7 +51,7 @@ void onBusError(hardwareSerial_error_t err) {
 }
 
 void busStart() {
-  Serial1.setRxBufferSize(2048);
+  Serial1.setRxBufferSize(4096);  // covers ~1.6 s of traffic if loop() stalls
   Serial1.onReceiveError(onBusError);
   Serial1.begin(busBaud, SERIAL_8N1, PIN_HTR_RX, -1);  // RX only
   Serial1.setRxFIFOFull(1);  // hand over every byte at once, for accurate gap timing
@@ -153,34 +147,6 @@ void detectBaud() {
   busStart();
 }
 
-// ---- Wi-Fi ----
-void wifiStart() {
-#if HAVE_WIFI
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname("diesel-heater");
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.printf("Wi-Fi: connecting to \"%s\"...\n", WIFI_SSID);
-#else
-  Serial.println("Wi-Fi: off (no include/secrets.h)");
-#endif
-}
-
-void wifiPoll() {
-#if HAVE_WIFI
-  static wl_status_t last = WL_IDLE_STATUS;
-  wl_status_t st = WiFi.status();
-  if (st == last) return;
-  last = st;
-  if (st == WL_CONNECTED)
-    Serial.printf("Wi-Fi: connected, IP %s, RSSI %d dBm\n", WiFi.localIP().toString().c_str(),
-                  WiFi.RSSI());
-  else if (st == WL_DISCONNECTED || st == WL_CONNECTION_LOST)
-    Serial.println("Wi-Fi: disconnected, retrying");
-  else if (st == WL_NO_SSID_AVAIL)
-    Serial.println("Wi-Fi: SSID not found");
-#endif
-}
-
 // ---- I2C scan (wiring check) ----
 int scanBus() {
   int found = 0;
@@ -267,12 +233,14 @@ void printStatus() {
                 (unsigned long)totalBytes, (unsigned long)totalFrames,
                 (unsigned long)frameErrors, (unsigned long)overflowErrors, (unsigned long)breaks,
                 digitalRead(PIN_HTR_RX) ? "HIGH" : "LOW");
-#if HAVE_WIFI
-  if (WiFi.status() == WL_CONNECTED)
-    Serial.printf("Wi-Fi: %s, RSSI %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-  else
-    Serial.println("Wi-Fi: not connected");
-#endif
+  netPrintStatus();
+
+  Telemetry t;
+  t.tempC = lastTemp;
+  t.rh = lastRh;
+  t.busFrames = totalFrames;
+  t.busErrors = frameErrors + overflowErrors;
+  netUpdate(t);
 }
 
 void printHelp() {
@@ -342,7 +310,7 @@ void setup() {
     Serial.println("AHT10: not found at 0x38");
   i2cScan();
 
-  wifiStart();
+  netBegin();
   busStart();
   printHelp();
   printStatus();
@@ -351,7 +319,7 @@ void setup() {
 void loop() {
   static uint32_t lastStatus = 0;
   busPoll();
-  wifiPoll();
+  netLoop();
   consolePoll();
   if (millis() - lastStatus >= STATUS_PERIOD_MS) {
     lastStatus = millis();
