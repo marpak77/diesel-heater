@@ -23,7 +23,9 @@
 
 namespace {
 
-constexpr uint32_t STATUS_PERIOD_MS = 10000;
+// Read the AHT10 every 30 s: the thermostat (Phase 2) works on this reading.
+// Home Assistant gets the latest value once a minute (PUBLISH_PERIOD_MS in net.cpp).
+constexpr uint32_t STATUS_PERIOD_MS = 30000;
 constexpr size_t FRAME_MAX = 256;
 
 Aht10 aht(Wire);
@@ -291,6 +293,9 @@ void consolePoll() {
 }  // namespace
 
 void setup() {
+  // Power save: 80 MHz is the lowest clock Wi-Fi supports and plenty for this job.
+  // (Automatic light sleep is not compiled into the Arduino core, and would drop UART bytes anyway.)
+  setCpuFrequencyMhz(80);
   Serial.begin(115200);
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 3000) delay(10);  // wait briefly for the USB console

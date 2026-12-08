@@ -23,8 +23,10 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.2";
-constexpr uint32_t PUBLISH_PERIOD_MS = 30000;
+constexpr const char *FW_VERSION = "0.3";
+// Home Assistant update interval (power save). The sensor itself is read every 30 s
+// in main.cpp, so each update carries a reading at most 30 s old.
+constexpr uint32_t PUBLISH_PERIOD_MS = 60000;
 constexpr uint32_t MQTT_RETRY_MS = 15000;
 
 Telemetry current;
@@ -183,6 +185,9 @@ void netBegin() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   // Super Mini boards have a poorly matched antenna: full TX power often fails to connect.
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  // Power save: the radio sleeps between router beacons and wakes for traffic.
+  // The connection stays up, so MQTT and the web page keep working (with ~0.1-0.3 s more latency).
+  WiFi.setSleep(WIFI_PS_MAX_MODEM);
   Serial.printf("Wi-Fi: connecting to \"%s\"...\n", WIFI_SSID);
 #endif
   mqttNet.setConnectionTimeout(1000);  // keep loop() stalls short if the broker is unreachable
@@ -223,7 +228,9 @@ void netLoop() {
   if (millis() - lastPublish >= PUBLISH_PERIOD_MS) publishState();
 }
 
-void netUpdate(const Telemetry &t) { current = t; }
+void netUpdate(const Telemetry &t) {
+  current = t;
+}
 
 void netPrintStatus() {
   if (!wifiConfigured()) return;
