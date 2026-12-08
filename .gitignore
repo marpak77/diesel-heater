@@ -19,3 +19,6 @@ fp-info-cache
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Firmware secrets (Wi-Fi etc.)
+firmware/include/secrets.h
