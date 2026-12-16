@@ -1,16 +1,17 @@
-// Wi-Fi, status web page and Home Assistant (MQTT discovery).
+// Wi-Fi, web pages, OTA updates and Home Assistant (MQTT discovery + raw bus log).
 // Settings come from include/secrets.h (git-ignored, see secrets.example.h).
 #pragma once
 #include <Arduino.h>
 
+#include "bus.h"
+
 struct Telemetry {
   float tempC = NAN;
   float rh = NAN;
-  uint32_t busFrames = 0;
-  uint32_t busErrors = 0;
 };
 
-void netBegin();                        // start Wi-Fi, mDNS, web server, MQTT
-void netLoop();                         // call often from loop()
-void netUpdate(const Telemetry &t);     // new values; published to MQTT every 30 s
-void netPrintStatus();                  // one line per service on the USB console
+void netBegin();                             // start Wi-Fi; services start once connected
+void netLoop();                              // call often from loop()
+void netUpdate(const Telemetry &t);          // latest sensor values (published every 60 s)
+void netPublishBusEntry(const BusEntry &e);  // every bus frame and marker -> MQTT <node>/bus
+void netPrintStatus();                       // one line on the USB console

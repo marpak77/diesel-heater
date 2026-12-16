@@ -8,6 +8,15 @@ ESP Diesel Heater: ESP32 controller for a diesel (parking) heater.
 
 ## Layout
 
-- `firmware/` — PlatformIO project (`pio run`, `pio run -t upload`, `pio device monitor`); Wi-Fi in `include/secrets.h` (git-ignored, copy from `secrets.example.h`)
+- `firmware/` — PlatformIO project; Wi-Fi and MQTT login in `include/secrets.h` (git-ignored, copy from `secrets.example.h`)
+  - On this PC, Windows Smart App Control blocks `pio.exe`, so run PlatformIO as a module: `%USERPROFILE%\.platformio\penv\Scripts\python.exe -m platformio run` (also `-t upload --upload-port COM3`).
+  - Over Wi-Fi (no USB): build, then `python tools/ota_upload.py` (posts `.pio/build/supermini/firmware.bin` to `http://192.168.50.225/update`, login = MQTT user from secrets.h).
+  - `tools/analyze_bus.py` analyses bus captures (CSV from `/frames.csv` or the JSON-lines log from MQTT).
 - `hardware/` — schematics, PCB, datasheets
-- `docs/` — notes, decisions, measurements
+- `docs/` — notes, decisions, measurements; `docs/protocol-capture.md` = how to capture and verify the heater protocol
+
+## Running device
+
+- ESP at `192.168.50.225` (status page, `/frames`, `/frames.csv`, `/update`), node id `diesel_heater_d264`.
+- MQTT (Mosquitto on Home Assistant, 192.168.50.7): `diesel_heater_d264/state` (sensors), `/status` (online/offline), `/bus` (every frame and marker), `/cmd` (`mark <text>`, `detect`, `baud <n>`, `clear`).
+- Home Assistant itself is handled by the separate "Home Assistant" Claude session.

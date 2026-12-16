@@ -1,10 +1,12 @@
 #include "net.h"
 
 #include <ESPmDNS.h>
-#include <esp_mac.h>
+#include <HTTPUpdateServer.h>
 #include <PubSubClient.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <esp_mac.h>
+#include <time.h>
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -23,22 +25,31 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.3";
+constexpr const char *FW_VERSION = "0.4";
+constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
 constexpr uint32_t PUBLISH_PERIOD_MS = 60000;
 constexpr uint32_t MQTT_RETRY_MS = 15000;
+// Modem sleep makes incoming connections slow. Any web request switches sleep off
+// for this long, so the log pages and OTA uploads are quick.
+constexpr uint32_t AWAKE_AFTER_WEB_MS = 10 * 60 * 1000;
 
 Telemetry current;
-String nodeId;       // diesel_heater_xxxx (last MAC bytes), unique per board
-String stateTopic;   // <nodeId>/state
-String availTopic;   // <nodeId>/status
+String nodeId;      // diesel_heater_xxxx (last MAC bytes), unique per board
+String stateTopic;  // <nodeId>/state  sensor values, retained
+String availTopic;  // <nodeId>/status online/offline, retained
+String busTopic;    // <nodeId>/bus    every frame and marker (JSON), not retained
+String cmdTopic;    // <nodeId>/cmd    commands: "mark <text>", "baud <n>", "detect", "clear"
 
 WebServer web(80);
+HTTPUpdateServer updater;
 WiFiClient mqttNet;
 PubSubClient mqtt(mqttNet);
 bool servicesStarted = false;
 uint32_t lastPublish = 0, lastMqttTry = 0;
+uint32_t lastWebMs = 0;
+bool sleeping = false;
 
 bool wifiConfigured() {
 #ifdef WIFI_SSID
@@ -56,38 +67,111 @@ bool mqttConfigured() {
 #endif
 }
 
+void setPowerSave(bool on) {
+  if (on == sleeping) return;
+  WiFi.setSleep(on ? WIFI_PS_MAX_MODEM : WIFI_PS_NONE);
+  sleeping = on;
+}
+
 String num(float v, int decimals) { return isnan(v) ? String("null") : String(v, decimals); }
 
 String stateJson() {
+  BusStats b = busStats();
   return String("{\"temperature\":") + num(current.tempC, 2) + ",\"humidity\":" + num(current.rh, 1) +
-         ",\"rssi\":" + WiFi.RSSI() + ",\"bus_frames\":" + current.busFrames +
-         ",\"bus_errors\":" + current.busErrors + ",\"uptime_s\":" + millis() / 1000 + "}";
+         ",\"rssi\":" + WiFi.RSSI() + ",\"bus_frames\":" + b.frames + ",\"bus_crc_ok\":" + b.crcOk +
+         ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + b.baud +
+         ",\"uptime_s\":" + millis() / 1000 + "}";
 }
 
-// ---- Web page: http://diesel-heater.local/ and /json ----
+void runCommand(String cmd) {
+  cmd.trim();
+  if (cmd.startsWith("mark")) {
+    String note = cmd.substring(4);
+    note.trim();
+    busMark(note.length() ? note.c_str() : "mark");
+  } else if (cmd.startsWith("baud")) {
+    busSetBaud(cmd.substring(4).toInt());
+  } else if (cmd == "detect") {
+    busDetectBaud(true);
+  } else if (cmd == "clear") {
+    busClearLog();
+  }
+}
+
+// ---- Web pages ----
 void handleRoot() {
+  BusStats b = busStats();
   String s = "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-             "<title>Diesel Heater</title><body style='font-family:sans-serif'>"
+             "<title>Diesel Heater</title><body style='font-family:sans-serif;max-width:46em'>"
              "<h2>Diesel Heater (Phase 1, listen only)</h2><table>";
   s += "<tr><td>Temperature</td><td>" + num(current.tempC, 2) + " &deg;C</td></tr>";
   s += "<tr><td>Humidity</td><td>" + num(current.rh, 1) + " %</td></tr>";
-  s += "<tr><td>Bus frames</td><td>" + String(current.busFrames) + "</td></tr>";
-  s += "<tr><td>Bus errors</td><td>" + String(current.busErrors) + "</td></tr>";
-  s += "<tr><td>Wi-Fi RSSI</td><td>" + String(WiFi.RSSI()) + " dBm</td></tr>";
-  s += "<tr><td>MQTT</td><td>" + String(mqtt.connected() ? "connected" : "not connected") +
-       " (state " + String(mqtt.state()) + ")</td></tr>";
-  s += "<tr><td>Node id</td><td>" + nodeId + "</td></tr>";
-  s += "</table><p><a href=/json>JSON</a></p>";
+  s += "<tr><td>Bus</td><td>" + String(b.baud) + " baud, line " + (b.lineHigh ? "HIGH" : "LOW") + "</td></tr>";
+  s += "<tr><td>Frames</td><td>" + String(b.frames) + " (CRC ok " + b.crcOk + ", bad " + b.crcBad +
+       "), framing errors " + b.framingErrors + "</td></tr>";
+  s += "<tr><td>Wi-Fi</td><td>" + String(WiFi.RSSI()) + " dBm</td></tr>";
+  s += "<tr><td>MQTT</td><td>" + String(mqtt.connected() ? "connected" : "not connected") + "</td></tr>";
+  s += "<tr><td>Firmware</td><td>" + String(FW_VERSION) + ", node " + nodeId + "</td></tr></table>";
+  s += "<h3>Marker</h3><form action=/mark><input name=note size=40 placeholder='e.g. heater ON, set 20 C'>"
+       " <button>Add to log</button></form>";
+  s += "<p><a href=/frames>Frame log</a> &middot; <a href=/frames.csv>CSV</a> &middot; "
+       "<a href=/json>JSON</a> &middot; <a href=/detect>Measure baud</a> &middot; "
+       "<a href=/update>Firmware update</a></p>";
   web.send(200, "text/html", s);
+}
+
+void sendLog(bool csv) {
+  size_t n = busLogCount();
+  size_t from = 0;
+  if (web.hasArg("n")) {
+    size_t want = web.arg("n").toInt();
+    if (want < n) from = n - want;
+  }
+  web.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  web.send(200, csv ? "text/csv" : "text/plain; charset=utf-8", "");
+  web.sendContent(csv ? "epoch_ms,uptime_ms,gap_us,len,hex,crc,note\n"
+                      : "Bus log, oldest first (crc: ok = CRC-16/MODBUS matches)\n");
+  BusEntry e;
+  String chunk;
+  for (size_t i = from; i < n && busLogGet(i, e); ++i) {
+    chunk += csv ? busEntryCsv(e) : busEntryText(e);
+    chunk += "\n";
+    if (chunk.length() > 1400) {
+      web.sendContent(chunk);
+      chunk = "";
+    }
+  }
+  if (chunk.length()) web.sendContent(chunk);
+  web.sendContent("");
 }
 
 void startServices() {
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
+  configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
+
+  web.addMiddleware([](WebServer &, Middleware::Callback next) {
+    lastWebMs = millis();
+    setPowerSave(false);
+    return next();
+  });
   web.on("/", handleRoot);
   web.on("/json", [] { web.send(200, "application/json", stateJson()); });
+  web.on("/frames", [] { sendLog(false); });
+  web.on("/frames.csv", [] { sendLog(true); });
+  web.on("/mark", [] {
+    runCommand("mark " + web.arg("note"));
+    web.sendHeader("Location", "/");
+    web.send(303);
+  });
+  web.on("/detect", [] {
+    busDetectBaud(true);
+    web.sendHeader("Location", "/frames?n=20");
+    web.send(303);
+  });
+  // Firmware upload from a browser or curl (user/password = the MQTT login).
+  updater.setup(&web, "/update", MQTT_USER, MQTT_PASS);
   web.begin();
-  Serial.printf("Web: http://%s.local/ or http://%s/\n", HOSTNAME,
-                WiFi.localIP().toString().c_str());
+  Serial.printf("Web: http://%s/ (frames: /frames, OTA: /update)\n", WiFi.localIP().toString().c_str());
   servicesStarted = true;
 }
 
@@ -119,6 +203,12 @@ void publishState() {
   lastPublish = millis();
 }
 
+void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  String cmd;
+  for (unsigned int i = 0; i < len; ++i) cmd += (char)payload[i];
+  if (cmdTopic == topic) runCommand(cmd);
+}
+
 void mqttConnect() {
 #ifdef MQTT_HOST
   lastMqttTry = millis();
@@ -140,8 +230,13 @@ void mqttConnect() {
                    "{{ value_json.rssi }}", true);
   publishDiscovery("bus_frames", "Bus frames", nullptr, nullptr, "total_increasing",
                    "{{ value_json.bus_frames }}", true);
+  publishDiscovery("bus_crc_ok", "Bus frames CRC ok", nullptr, nullptr, "total_increasing",
+                   "{{ value_json.bus_crc_ok }}", true);
   publishDiscovery("bus_errors", "Bus errors", nullptr, nullptr, "total_increasing",
                    "{{ value_json.bus_errors }}", true);
+  publishDiscovery("bus_baud", "Bus baud rate", "Bd", nullptr, nullptr,
+                   "{{ value_json.bus_baud }}", true);
+  mqtt.subscribe(cmdTopic.c_str());
   mqtt.publish(availTopic.c_str(), "online", true);
   publishState();
 #endif
@@ -157,6 +252,8 @@ void netBegin() {
   nodeId = id;
   stateTopic = nodeId + "/state";
   availTopic = nodeId + "/status";
+  busTopic = nodeId + "/bus";
+  cmdTopic = nodeId + "/cmd";
   Serial.printf("Node id: %s (MQTT client id and topic prefix)\n", nodeId.c_str());
 
   if (!wifiConfigured()) {
@@ -166,33 +263,22 @@ void netBegin() {
 #ifdef WIFI_SSID
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
-
-  // List the 2.4 GHz networks the ESP can see (the C3 has no 5 GHz radio).
-  int n = WiFi.scanNetworks();
-  Serial.printf("Wi-Fi scan: %d networks\n", n);
-  for (int i = 0; i < n && i < 12; ++i)
-    Serial.printf("  %-24s ch %2ld  %4ld dBm  auth %d%s\n", WiFi.SSID(i).c_str(),
-                  (long)WiFi.channel(i), (long)WiFi.RSSI(i), (int)WiFi.encryptionType(i),
-                  WiFi.SSID(i) == WIFI_SSID ? "  <-- ours" : "");
-  WiFi.scanDelete();
-
   WiFi.onEvent(
       [](WiFiEvent_t, WiFiEventInfo_t info) {
         Serial.printf("Wi-Fi: disconnect reason %d\n", info.wifi_sta_disconnected.reason);
       },
       ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   // Super Mini boards have a poorly matched antenna: full TX power often fails to connect.
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
   // Power save: the radio sleeps between router beacons and wakes for traffic.
-  // The connection stays up, so MQTT and the web page keep working (with ~0.1-0.3 s more latency).
-  WiFi.setSleep(WIFI_PS_MAX_MODEM);
+  setPowerSave(true);
   Serial.printf("Wi-Fi: connecting to \"%s\"...\n", WIFI_SSID);
 #endif
   mqttNet.setConnectionTimeout(1000);  // keep loop() stalls short if the broker is unreachable
   mqtt.setBufferSize(1024);            // discovery messages are ~600 bytes
   mqtt.setSocketTimeout(2);
+  mqtt.setCallback(onMqttMessage);
 }
 
 void netLoop() {
@@ -218,6 +304,7 @@ void netLoop() {
   if (st != WL_CONNECTED) return;
 
   web.handleClient();
+  if (!sleeping && millis() - lastWebMs > AWAKE_AFTER_WEB_MS) setPowerSave(true);
 
   if (!mqttConfigured()) return;
   if (!mqtt.connected()) {
@@ -228,8 +315,21 @@ void netLoop() {
   if (millis() - lastPublish >= PUBLISH_PERIOD_MS) publishState();
 }
 
-void netUpdate(const Telemetry &t) {
-  current = t;
+void netUpdate(const Telemetry &t) { current = t; }
+
+void netPublishBusEntry(const BusEntry &e) {
+  if (!mqtt.connected()) return;
+  String p = String("{\"t\":") + (unsigned long long)e.epochMs + ",\"up_ms\":" + e.ms;
+  if (e.len) {
+    p += String(",\"gap_us\":") + e.gapUs + ",\"len\":" + e.len + ",\"hex\":\"" + busEntryHex(e) +
+         "\",\"crc\":" + e.crc;
+  } else {
+    String note = (const char *)e.data;
+    note.replace("\"", "'");
+    p += ",\"mark\":\"" + note + "\"";
+  }
+  p += "}";
+  mqtt.publish(busTopic.c_str(), p.c_str(), false);
 }
 
 void netPrintStatus() {
