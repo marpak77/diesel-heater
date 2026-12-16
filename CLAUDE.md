@@ -19,4 +19,5 @@ ESP Diesel Heater: ESP32 controller for a diesel (parking) heater.
 
 - ESP at `192.168.50.225` (status page, `/frames`, `/frames.csv`, `/update`), node id `diesel_heater_d264`.
 - MQTT (Mosquitto on Home Assistant, 192.168.50.7): `diesel_heater_d264/state` (sensors), `/status` (online/offline), `/bus` (every frame and marker), `/cmd` (`mark <text>`, `detect`, `baud <n>`, `clear`).
+- Permanent bus log: Home Assistant appends every `/bus` message to `\\HOMEASSISTANT\share\diesel_heater\bus-YYYY-MM-DD.jsonl` (Samba; use the host name, not the IP: Windows keeps the login per server name). Analyse with `tools/analyze_bus.py <file>`.
 - Home Assistant itself is handled by the separate "Home Assistant" Claude session.
