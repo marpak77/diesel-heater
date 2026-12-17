@@ -25,7 +25,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.4";
+constexpr const char *FW_VERSION = "0.6";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -48,6 +48,13 @@ WiFiClient mqttNet;
 PubSubClient mqtt(mqttNet);
 bool servicesStarted = false;
 uint32_t lastPublish = 0, lastMqttTry = 0;
+
+// Frames without a valid CRC are not sent to MQTT one by one (line noise can be
+// 50+ per second); a summary goes out every 10 s instead. "mqtt all" sends everything.
+constexpr uint32_t SKIPPED_SUMMARY_MS = 10000;
+bool publishAllFrames = false;
+uint32_t skippedFrames = 0, skippedBytes = 0, lastSkippedSummary = 0;
+String skippedLastHex;
 uint32_t lastWebMs = 0;
 bool sleeping = false;
 
@@ -79,7 +86,7 @@ String stateJson() {
   BusStats b = busStats();
   return String("{\"temperature\":") + num(current.tempC, 2) + ",\"humidity\":" + num(current.rh, 1) +
          ",\"rssi\":" + WiFi.RSSI() + ",\"bus_frames\":" + b.frames + ",\"bus_crc_ok\":" + b.crcOk +
-         ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + b.baud +
+         ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + (b.pulseMode ? 0 : b.baud) + ",\"bus_mode\":\"" + (b.pulseMode ? "pulse" : "uart") + "\"" +
          ",\"uptime_s\":" + millis() / 1000 + "}";
 }
 
@@ -95,6 +102,11 @@ void runCommand(String cmd) {
     busDetectBaud(true);
   } else if (cmd == "clear") {
     busClearLog();
+  } else if (cmd == "mode pulse" || cmd == "mode uart") {
+    busSetPulseMode(cmd == "mode pulse");
+  } else if (cmd == "mqtt all" || cmd == "mqtt crc") {
+    publishAllFrames = cmd == "mqtt all";
+    busMark(publishAllFrames ? "MQTT: every frame" : "MQTT: CRC-ok frames + 10 s summary");
   }
 }
 
@@ -106,8 +118,9 @@ void handleRoot() {
              "<h2>Diesel Heater (Phase 1, listen only)</h2><table>";
   s += "<tr><td>Temperature</td><td>" + num(current.tempC, 2) + " &deg;C</td></tr>";
   s += "<tr><td>Humidity</td><td>" + num(current.rh, 1) + " %</td></tr>";
-  s += "<tr><td>Bus</td><td>" + String(b.baud) + " baud, line " + (b.lineHigh ? "HIGH" : "LOW") + "</td></tr>";
-  s += "<tr><td>Frames</td><td>" + String(b.frames) + " (CRC ok " + b.crcOk + ", bad " + b.crcBad +
+  s += "<tr><td>Bus</td><td>" + (b.pulseMode ? String("pulse-length code") : String(b.baud) + " baud UART") +
+       ", line " + (b.lineHigh ? "HIGH" : "LOW") + "</td></tr>";
+  s += "<tr><td>Frames</td><td>" + String(b.frames) + " (valid " + b.crcOk + ", broken " + b.crcBad +
        "), framing errors " + b.framingErrors + "</td></tr>";
   s += "<tr><td>Wi-Fi</td><td>" + String(WiFi.RSSI()) + " dBm</td></tr>";
   s += "<tr><td>MQTT</td><td>" + String(mqtt.connected() ? "connected" : "not connected") + "</td></tr>";
@@ -115,7 +128,7 @@ void handleRoot() {
   s += "<h3>Marker</h3><form action=/mark><input name=note size=40 placeholder='e.g. heater ON, set 20 C'>"
        " <button>Add to log</button></form>";
   s += "<p><a href=/frames>Frame log</a> &middot; <a href=/frames.csv>CSV</a> &middot; "
-       "<a href=/json>JSON</a> &middot; <a href=/detect>Measure baud</a> &middot; "
+       "<a href=/json>JSON</a> &middot; <a href=/detect>Measure baud</a> &middot; <a href=/edges>Pulse timing</a> &middot; "
        "<a href=/update>Firmware update</a></p>";
   web.send(200, "text/html", s);
 }
@@ -129,8 +142,8 @@ void sendLog(bool csv) {
   }
   web.setContentLength(CONTENT_LENGTH_UNKNOWN);
   web.send(200, csv ? "text/csv" : "text/plain; charset=utf-8", "");
-  web.sendContent(csv ? "epoch_ms,uptime_ms,gap_us,len,hex,crc,note\n"
-                      : "Bus log, oldest first (crc: ok = CRC-16/MODBUS matches)\n");
+  web.sendContent(csv ? "epoch_ms,uptime_ms,gap_us,len,hex,crc,note,bits\n"
+                      : "Bus log, oldest first (UART: ok = CRC-16/MODBUS matches; pulse: ok = clean 12 ms bit cells)\n");
   BusEntry e;
   String chunk;
   for (size_t i = from; i < n && busLogGet(i, e); ++i) {
@@ -167,6 +180,10 @@ void startServices() {
     busDetectBaud(true);
     web.sendHeader("Location", "/frames?n=20");
     web.send(303);
+  });
+  web.on("/edges", [] {
+    uint32_t ms = web.hasArg("ms") ? web.arg("ms").toInt() : 2000;
+    web.send(200, "text/plain; charset=utf-8", busCaptureEdges(ms));
   });
   // Firmware upload from a browser or curl (user/password = the MQTT login).
   updater.setup(&web, "/update", MQTT_USER, MQTT_PASS);
@@ -230,7 +247,7 @@ void mqttConnect() {
                    "{{ value_json.rssi }}", true);
   publishDiscovery("bus_frames", "Bus frames", nullptr, nullptr, "total_increasing",
                    "{{ value_json.bus_frames }}", true);
-  publishDiscovery("bus_crc_ok", "Bus frames CRC ok", nullptr, nullptr, "total_increasing",
+  publishDiscovery("bus_crc_ok", "Bus frames valid", nullptr, nullptr, "total_increasing",
                    "{{ value_json.bus_crc_ok }}", true);
   publishDiscovery("bus_errors", "Bus errors", nullptr, nullptr, "total_increasing",
                    "{{ value_json.bus_errors }}", true);
@@ -313,16 +330,34 @@ void netLoop() {
   }
   mqtt.loop();
   if (millis() - lastPublish >= PUBLISH_PERIOD_MS) publishState();
+  if (skippedFrames && millis() - lastSkippedSummary >= SKIPPED_SUMMARY_MS) {
+    lastSkippedSummary = millis();
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    uint64_t t = tv.tv_sec > 1700000000 ? (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000 : 0;
+    String p = String("{\"t\":") + (unsigned long long)t + ",\"up_ms\":" + millis() +
+               ",\"skipped\":" + skippedFrames + ",\"skipped_bytes\":" + skippedBytes +
+               ",\"last_hex\":\"" + skippedLastHex.substring(0, 64) + "\"}";
+    mqtt.publish(busTopic.c_str(), p.c_str(), false);
+    skippedFrames = skippedBytes = 0;
+  }
 }
 
 void netUpdate(const Telemetry &t) { current = t; }
 
 void netPublishBusEntry(const BusEntry &e) {
   if (!mqtt.connected()) return;
+  if (e.len && e.crc <= 0 && !publishAllFrames) {
+    skippedFrames++;
+    skippedBytes += e.len;
+    skippedLastHex = busEntryHex(e);
+    return;
+  }
   String p = String("{\"t\":") + (unsigned long long)e.epochMs + ",\"up_ms\":" + e.ms;
   if (e.len) {
     p += String(",\"gap_us\":") + e.gapUs + ",\"len\":" + e.len + ",\"hex\":\"" + busEntryHex(e) +
          "\",\"crc\":" + e.crc;
+    if (e.bits) p += String(",\"bits\":") + e.bits;
   } else {
     String note = (const char *)e.data;
     note.replace("\"", "'");

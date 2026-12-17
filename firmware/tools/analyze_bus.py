@@ -60,7 +60,8 @@ def load(path: pathlib.Path):
             if r["len"] in ("", "0"):
                 rows.append({"t": t, "mark": r["note"]})
             else:
-                rows.append({"t": t, "gap_us": int(r["gap_us"]), "data": bytes.fromhex(r["hex"])})
+                rows.append({"t": t, "gap_us": int(r["gap_us"]), "data": bytes.fromhex(r["hex"]),
+                             "crc": int(r["crc"] or -1), "bits": int(r.get("bits") or 0)})
     else:
         for line in text.splitlines():
             i = line.find("{")
@@ -74,16 +75,30 @@ def load(path: pathlib.Path):
             if "mark" in j:
                 rows.append({"t": t, "mark": j["mark"]})
             elif "hex" in j:
-                rows.append({"t": t, "gap_us": j.get("gap_us", 0), "data": bytes.fromhex(j["hex"])})
+                rows.append({"t": t, "gap_us": j.get("gap_us", 0), "data": bytes.fromhex(j["hex"]),
+                             "crc": j.get("crc", -1), "bits": j.get("bits", 0)})
     # Role by timing: a frame right after another (< 200 ms) is the reply ("B"),
     # a frame after a pause starts a new exchange ("A", presumably the controller).
-    prev_role = None
+    # Pulse-code frames (firmware 0.6+): 8-bit frames are commands ("A"), longer
+    # frames are replies ("B") to the command before them.
+    prev_role, last_cmd = None, "?"
     for r in rows:
         if "data" not in r:
             continue
-        r["role"] = "B" if prev_role == "A" and r.get("gap_us", 10**9) < 200_000 else "A"
+        if r.get("bits"):
+            r["role"] = "A" if r["bits"] == 8 else "B"
+            if r["role"] == "A":
+                last_cmd = r["data"].hex().upper()
+            r["after"] = last_cmd
+        else:
+            r["role"] = "B" if prev_role == "A" and r.get("gap_us", 10**9) < 200_000 else "A"
         prev_role = r["role"]
     return rows
+
+
+def crc_len(r):
+    """Trailing CRC bytes: 2 for UART frames, none for pulse-code frames."""
+    return 0 if r.get("bits") else 2
 
 
 def ts(t):
@@ -95,6 +110,10 @@ def ts(t):
 def ftype(r) -> str:
     """Frame type key: role (A = first, B = reply) + length + first two bytes (header)."""
     f = r["data"]
+    if r.get("bits"):
+        if r["role"] == "A":
+            return f"A cmd {f.hex().upper()}"
+        return f"B {r['bits']}b after {r.get('after', '?')}"
     return f"{r.get('role', '?')} {len(f)}B {f[:2].hex(' ').upper()}"
 
 
@@ -106,6 +125,18 @@ def summary(rows):
         print("No frames: the bus was silent or not connected.")
         return
     print("\n1) Framing")
+    pulse = [r for r in frames if r.get("bits")]
+    if pulse:
+        for b, n in sorted(Counter(r["bits"] for r in pulse).items()):
+            print(f"   pulse code {b:3d} bits: {n} frames")
+        ok = sum(1 for r in pulse if r.get("crc") == 1)
+        print(f"   clean framing (12 ms cells, whole bytes): {ok} of {len(pulse)} ({100 * ok / len(pulse):.1f} %)")
+        print("   -> pulse code decoded reliably" if ok >= 0.95 * len(pulse) else
+              "   -> many broken frames: check the wiring / noise (see /edges on the ESP)")
+        frames = [r for r in frames if not r.get("bits")]
+        if not frames:
+            summary_pairs(pulse)
+            return
     for ln, n in sorted(Counter(len(r["data"]) for r in frames).items()):
         print(f"   length {ln:3d}: {n} frames")
     crc = Counter(crc_state(r["data"]) for r in frames)
@@ -117,6 +148,10 @@ def summary(rows):
         print("   -> CRC does NOT match on most frames: wrong baud rate, wrong frame splitting,")
         print("      or a different checksum. Check the 'Bus baud rate' sensor and the gaps below.")
 
+    summary_pairs(frames)
+
+
+def summary_pairs(frames):
     print("\n2) Timing and pairing")
     gaps = [r["gap_us"] / 1000 for r in frames if r.get("gap_us")]
     if gaps:
@@ -146,7 +181,8 @@ def summary(rows):
         ln = len(fs[0])
         for i in range(ln):
             vals = Counter(f[i] for f in fs if len(f) == ln)
-            note = "  (CRC)" if i >= ln - 2 else ""
+            pulse_type = k.startswith("A cmd") or " b after " in f" {k} " or "b after" in k
+            note = "  (CRC)" if not pulse_type and i >= ln - 2 else ""
             if len(vals) == 1:
                 print(f"     [{i:2d}] const 0x{next(iter(vals)):02X} ({next(iter(vals))}){note}")
             else:
@@ -166,14 +202,15 @@ def changes(rows):
         k = ftype(r)
         prev = last.get(k)
         last[k] = f
-        body = f[:-2] if len(f) > 2 else f
-        if prev is not None and prev[:-2] == body:
+        c = crc_len(r)
+        body = f[:-c] if c and len(f) > c else f
+        if prev is not None and (prev[:-c] if c else prev) == body:
             continue
         cells = []
         for i, b in enumerate(f):
-            changed = prev is not None and i < len(prev) and prev[i] != b and i < len(f) - 2
+            changed = prev is not None and i < len(prev) and prev[i] != b and i < len(f) - c
             cells.append(f"[{b:02X}]" if changed else f" {b:02X} ")
-        print(f"{ts(r['t'])}  {k:12s} " + "".join(cells))
+        print(f"{ts(r['t'])}  {k:16s} " + "".join(cells))
 
 
 # ---- Afterburner hypothesis (github.com/rayjamesdev/Afterburner, "blue wire" protocol) ----
@@ -185,7 +222,39 @@ def u16(f, i):
     return (f[i] << 8) | f[i + 1]
 
 
+def decode_pulse(rows):
+    """One line per bus cycle: each command with its reply, replies also as numbers."""
+    print("Pulse-code cycles: command -> reply (reply bytes also as unsigned and 16-bit values)")
+    line, t0 = [], None
+    def flush():
+        if line:
+            print(f"{ts(t0)}  " + "   ".join(line))
+    for r in rows:
+        if "mark" in r:
+            flush(); line.clear()
+            print(f"{ts(r['t'])}  ==== MARK: {r['mark']} ====")
+            continue
+        if not r.get("bits"):
+            continue
+        f = r["data"]
+        bad = "" if r.get("crc") == 1 else "!"
+        if r["role"] == "A":
+            if r.get("gap_us", 0) > 100_000:
+                flush(); line.clear(); t0 = r["t"]
+            if t0 is None:
+                t0 = r["t"]
+            line.append(f"{f.hex().upper()}{bad}")
+        else:
+            nums = " ".join(str(b) for b in f)
+            word = f" ={int.from_bytes(f, 'big')}" if len(f) == 2 else ""
+            line[-1:] = [(line[-1] if line else "?") + f" -> {f.hex(' ').upper()}{bad} ({nums}{word})"]
+    flush()
+
+
 def decode(rows):
+    if any(r.get("bits") for r in rows if "data" in r):
+        decode_pulse(rows)
+        return
     print("Decode per Afterburner (HYPOTHESIS: compare with the controller display)")
     for r in rows:
         if "mark" in r:

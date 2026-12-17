@@ -3,34 +3,34 @@
 Goal: record the traffic between the Vevor heater and its 5-button controller, and prove
 we understand it before the ESP ever sends anything (Phase 2).
 
-The ESP (firmware 0.4+) does this by itself, without a PC:
+This heater uses a **pulse-length code, not UART**. What is known so far is in
+`protocol.md`. The ESP (firmware 0.6+) decodes it by itself, without a PC:
 
 | Where | What | How long |
 |---|---|---|
-| ESP RAM | last ~1200 frames and markers | about 10 min of traffic; lost on reboot |
+| ESP RAM | last ~1200 messages and markers | about 5 min of traffic (4 messages/s); lost on reboot |
 | `http://192.168.50.225/frames` | that log as text (`?n=50` for the last 50) | – |
 | `http://192.168.50.225/frames.csv` | the same as CSV, for the analysis script | – |
-| MQTT `diesel_heater_d264/bus` | every frame and marker as JSON | permanent once Home Assistant writes it to a file |
-| USB console (115200) | every frame as it arrives | only while a PC is attached |
+| `http://192.168.50.225/edges?ms=3000` | raw pulse timing on the wire (histogram + sequence) | – |
+| MQTT `diesel_heater_d264/bus` | every valid message and marker as JSON (broken ones as a 10 s summary) | permanent: Home Assistant writes `\\HOMEASSISTANT\share\diesel_heater\bus-YYYY-MM-DD.jsonl` |
+| USB console (115200) | every message as it arrives | only while a PC is attached |
 
 ## How we know the decoding is right
 
-1. **CRC check.** Every frame is checked against CRC-16/MODBUS, the checksum the Afterburner
-   project documents for these heaters. If at least 95 % of frames pass, the baud rate, the
-   framing and the frame boundaries are all correct: a wrong baud rate never produces valid CRCs.
-   The "Bus frames CRC ok" sensor in Home Assistant counts them.
-2. **Automatic baud check.** If traffic arrives but no frame passes CRC, the ESP measures the
-   bit time on the wire and switches to the measured baud rate by itself. A marker in the log
-   says what it measured. The "Bus baud rate" sensor shows the rate in use.
-3. **Request and reply.** The analysis script pairs each request with its reply by timing and
-   shows which bytes are constant and which change.
+1. **Clean framing.** Every message must start with the 30 ms sync and consist of 12 ms bit
+   cells that add up to whole bytes. Noise or a wrong decoder breaks this immediately. The
+   "Bus frames valid" sensor in Home Assistant counts the clean ones (≥ 95 % = decoder right).
+2. **Raw timing.** `/edges` shows the pulse widths on the wire. If the framing ever goes
+   bad, this shows why (noise, a different code, the controller unplugged).
+3. **Request and reply.** The analysis script pairs each 8-bit command with the 16-bit reply
+   after it and shows which bytes are constant and which change.
 4. **Markers.** You add a marker each time you press a button. The script then shows exactly
-   which bytes changed at that moment.
-5. **Cross-check with the display.** The script decodes the frames with the Afterburner field
-   map (supply voltage, setpoint, room temperature, run state). Those numbers must match what
-   the controller's display shows. Note the display values in markers.
+   which bytes changed at that moment, and any new commands that appear.
+5. **Cross-check with the display.** Values that track the display (setpoint, temperature,
+   voltage) pin down both the meaning and the bit convention. Note the display values in markers.
 
 Only when all five agree is the protocol "known". Until then the field map is a hypothesis.
+(For heaters that do speak UART, `mode uart` on `/cmd` switches to the 25000 Bd / CRC receiver.)
 
 ## Before connecting
 
@@ -39,7 +39,7 @@ Only when all five agree is the protocol "known". Until then the field map is a 
 2. **JP1 open** (no jumper). The ESP cannot drive the bus at all.
 3. Connect BLACK first, then BLUE.
 4. Open `http://192.168.50.225/`: "Frames" must start counting within a few seconds and
-   "CRC ok" should rise with it.
+   "valid" should rise with it (about 4 messages per second).
 
 ## Capture session (about 15 minutes)
 
@@ -67,7 +67,7 @@ save `http://192.168.50.225/frames.csv` after step 5 and again at the end (Ctrl+
 
 ```
 cd firmware
-python tools/analyze_bus.py capture.csv              # framing, CRC, timing, byte map
+python tools/analyze_bus.py capture.csv              # framing, timing, command/reply byte map
 python tools/analyze_bus.py capture.csv --changes    # what changed at each marker
 python tools/analyze_bus.py capture.csv --decode     # Afterburner field map vs. display
 ```

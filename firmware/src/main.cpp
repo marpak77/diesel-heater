@@ -83,7 +83,7 @@ void readSensorAndReport() {
 
 void printHelp() {
   Serial.println("Commands: h help | s status | m <text> marker | d measure baud | b <baud> | "
-                 "g <ms> frame gap | i I2C scan");
+                 "g <ms> frame gap | e <ms> pulse timing | p 1/0 pulse/UART receiver | i I2C scan");
 }
 
 void consolePoll() {
@@ -109,6 +109,8 @@ void consolePoll() {
       case 'd': busDetectBaud(true); break;
       case 'b': busSetBaud(arg); break;
       case 'g': busSetGapMs(arg); break;
+      case 'p': busSetPulseMode(arg != 0); break;
+      case 'e': Serial.print(busCaptureEdges(arg ? arg : 2000)); break;
       default: printHelp(); break;
     }
   }

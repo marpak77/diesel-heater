@@ -4,6 +4,7 @@
 #include <time.h>
 
 #include "pins.h"
+#include "soc/gpio_reg.h"
 
 namespace {
 
@@ -64,6 +65,19 @@ int8_t checkCrc(const uint8_t *d, size_t n) {
 }
 
 void store(const BusEntry &e) {
+  // A short frame that repeats the last one (line noise, pulses that aren't UART
+  // bytes) only bumps a counter, so it doesn't push real frames out of the log.
+  if (e.len && e.len < 4 && ringCount) {
+    BusEntry &last = ring[(ringHead + ringCount - 1) % LOG_SIZE];
+    if (last.len == e.len && !memcmp(last.data, e.data, e.len) && e.ms - last.ms < 2000 &&
+        last.repeat < 65535) {
+      last.repeat++;
+      last.ms = e.ms;
+      last.epochMs = e.epochMs;
+      if (callback) callback(e);
+      return;
+    }
+  }
   ring[(ringHead + ringCount) % LOG_SIZE] = e;
   if (ringCount < LOG_SIZE)
     ringCount++;
@@ -122,61 +136,237 @@ void resetBaudBookkeeping() {
   bytesAtBaud = framesAtBaud = crcOkAtBaud = 0;
 }
 
-// ---- Baud rate detection: time the edges on the RX pin ----
-constexpr size_t MAX_WIDTHS = 4000;
-uint16_t widths[MAX_WIDTHS];
-volatile size_t widthCount = 0;
+// ---- Edge timing on the RX pin (baud detection and pulse capture) ----
+// Each entry: width in microseconds of the level that just ended, bit 31 = that level (1 = HIGH).
+constexpr size_t MAX_EDGES = 4000;
+constexpr uint32_t LEVEL_BIT = 0x80000000u;
+uint32_t edgeLog[MAX_EDGES];
+volatile size_t edgeCount = 0;
 volatile uint32_t lastEdgeUs = 0;
 
 void IRAM_ATTR onEdge() {
   uint32_t now = micros();
   uint32_t w = now - lastEdgeUs;
   lastEdgeUs = now;
-  size_t c = widthCount;
-  if (c < MAX_WIDTHS && w < 65535) {
-    widths[c] = (uint16_t)w;
-    widthCount = c + 1;
+  bool nowHigh = REG_READ(GPIO_IN_REG) & (1u << PIN_HTR_RX);
+  size_t c = edgeCount;
+  if (c < MAX_EDGES) {
+    edgeLog[c] = (w & ~LEVEL_BIT) | (nowHigh ? 0 : LEVEL_BIT);  // the level before this edge
+    edgeCount = c + 1;
   }
 }
 
-// Returns the measured baud rate, or 0 if the line was too quiet.
-uint32_t measureBaud(size_t &edges) {
-  Serial1.end();
+// Pause the UART and time the edges for `ms` (stops early when the buffer is full).
+void receiverStop();
+size_t captureEdges(uint32_t ms) {
+  receiverStop();
   pinMode(PIN_HTR_RX, INPUT);  // U3 has its own 10k pull-up
-  widthCount = 0;
+  edgeCount = 0;
   lastEdgeUs = micros();
   attachInterrupt(PIN_HTR_RX, onEdge, CHANGE);
-  delay(3000);
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms && edgeCount < MAX_EDGES) delay(5);
   detachInterrupt(PIN_HTR_RX);
-  size_t n = edges = widthCount;
+  return edgeCount;
+}
+
+inline uint32_t edgeWidth(size_t i) { return edgeLog[i] & ~LEVEL_BIT; }
+
+// Returns the measured baud rate, or 0 if the line doesn't look like UART.
+uint32_t measureBaud(size_t &edges) {
+  size_t n = edges = captureEdges(3000);
   if (n < 20) return 0;
 
   // Smallest width that occurs at least 5 times (within +-15 %) = one bit time.
+  // Entry 0 is the idle time before the first edge, so it's skipped.
   uint32_t best = 0;
   for (size_t i = 1; i < n; ++i) {
-    uint32_t w = widths[i];
+    uint32_t w = edgeWidth(i);
     if (w < 3 || (best && w >= best)) continue;
     size_t similar = 0;
     for (size_t j = 1; j < n; ++j)
-      if (widths[j] * 100 >= w * 85 && widths[j] * 100 <= w * 115) similar++;
+      if (edgeWidth(j) * 100 >= w * 85 && edgeWidth(j) * 100 <= w * 115) similar++;
     if (similar >= 5) best = w;
   }
   if (!best) return 0;
   uint64_t sum = 0;
   size_t cnt = 0;
   for (size_t j = 1; j < n; ++j)
-    if (widths[j] * 100 >= best * 85 && widths[j] * 100 <= best * 115) {
-      sum += widths[j];
+    if (edgeWidth(j) * 100 >= best * 85 && edgeWidth(j) * 100 <= best * 115) {
+      sum += edgeWidth(j);
       cnt++;
     }
   float bitUs = (float)sum / cnt;
+
+  // UART check: the LOW pulses must be whole numbers of bit times (1..9 bits).
+  // Noise spikes or pulse-length coding fail this, and the baud is left alone.
+  size_t lows = 0, fits = 0;
+  for (size_t j = 1; j < n; ++j) {
+    if (edgeLog[j] & LEVEL_BIT) continue;
+    lows++;
+    float bits = edgeWidth(j) / bitUs;
+    int k = (int)(bits + 0.5f);
+    if (k >= 1 && k <= 9 && fabsf(bits - k) <= 0.25f) fits++;
+  }
+  if (!lows || fits * 100 < lows * 80) return 0;
   return (uint32_t)(1e6f / bitUs / 100.0f + 0.5f) * 100;  // round to 100 baud
 }
 
+// ---- Pulse receiver ----
+// The ISR only queues the width of each level; busPoll() decodes.
+constexpr size_t PQ_SIZE = 512;
+uint32_t pq[PQ_SIZE];
+volatile size_t pqHead = 0, pqTail = 0;
+volatile uint32_t pqDrops = 0;
+volatile uint32_t pulseLastUs = 0;
+bool pulseMode = true;
+
+void IRAM_ATTR onPulseEdge() {
+  uint32_t now = micros();
+  uint32_t w = now - pulseLastUs;
+  pulseLastUs = now;
+  size_t h = pqHead, n = (h + 1) % PQ_SIZE;
+  if (n == pqTail) {
+    pqDrops = pqDrops + 1;
+    return;
+  }
+  pq[h] = w;
+  pqHead = n;
+}
+
+constexpr uint32_t GLITCH_US = 200;          // edge bounce at a transition
+constexpr uint32_t SYNC_MIN_US = 15000, SYNC_MAX_US = 100000;
+constexpr uint32_t HALF_MIN_US = 2500, HALF_MAX_US = 10000;
+constexpr uint32_t CELL_US = 12000, CELL_TOL_US = 2000, LONG_HALF_US = 6000;
+constexpr uint32_t PULSE_IDLE_US = 20000;    // line quiet this long: decode what we have
+
+struct PulseMsg {
+  bool active = false;
+  bool ok = true;
+  bool haveHigh = false;
+  uint32_t highUs = 0;
+  uint32_t gapUs = 0;
+  uint64_t epochMs = 0;
+  uint32_t ms = 0;
+  uint16_t bits = 0;
+  uint8_t data[BUS_FRAME_MAX];
+} msg;
+uint32_t pdPending = 0, pdPrev = 0;
+bool pdHave = false;
+
+void emitPulseMsg() {
+  if (!msg.active) return;
+  msg.active = false;
+  if (msg.haveHigh) msg.ok = false;  // a HIGH half without its LOW half
+  BusEntry e;
+  e.epochMs = msg.epochMs;
+  e.ms = msg.ms;
+  e.gapUs = msg.gapUs;
+  e.bits = msg.bits;
+  e.len = (msg.bits + 7) / 8;
+  if (!e.len) e.len = 1;  // keep it a frame (len 0 means marker)
+  memcpy(e.data, msg.data, e.len);
+  e.crc = (msg.ok && msg.bits && msg.bits % 8 == 0) ? 1 : 0;
+  stats.frames++;
+  stats.bytes += msg.bits / 8;
+  if (e.crc) stats.crcOk++;
+  else stats.crcBad++;
+  store(e);
+  Serial.println(busEntryText(e));
+  digitalWrite(PIN_LED, LOW);
+}
+
+// One clean level width (bounces already removed).
+void pulseWidth(uint32_t w) {
+  if (w >= SYNC_MIN_US && w <= SYNC_MAX_US) {
+    emitPulseMsg();
+    msg.active = true;
+    msg.ok = true;
+    msg.haveHigh = false;
+    msg.bits = 0;
+    memset(msg.data, 0, sizeof(msg.data));
+    msg.gapUs = pdPrev;
+    msg.epochMs = nowEpochMs();
+    msg.ms = millis();
+  } else if (msg.active && w >= HALF_MIN_US && w <= HALF_MAX_US) {
+    if (!msg.haveHigh) {
+      msg.highUs = w;
+      msg.haveHigh = true;
+    } else {
+      uint32_t cell = msg.highUs + w;
+      if (cell + CELL_TOL_US < CELL_US || cell > CELL_US + CELL_TOL_US) msg.ok = false;
+      if (msg.bits < BUS_FRAME_MAX * 8) {
+        if (msg.highUs > LONG_HALF_US) msg.data[msg.bits / 8] |= 0x80 >> (msg.bits % 8);
+        msg.bits++;
+      } else {
+        msg.ok = false;
+      }
+      msg.haveHigh = false;
+    }
+  } else {
+    emitPulseMsg();  // end-of-message HIGH, idle, or something unexpected
+  }
+  pdPrev = w;
+}
+
+// Raw widths from the ISR. A very short width is a bounce right at a transition
+// (the GPIO interrupt can merge two quick edges into one), so it joins the
+// previous level instead of splitting it.
+void pulseRaw(uint32_t w) {
+  if (pdHave && w < GLITCH_US) {
+    pdPending += w;
+    return;
+  }
+  if (pdHave) pulseWidth(pdPending);
+  pdPending = w;
+  pdHave = true;
+}
+
+void pulsePoll() {
+  while (pqTail != pqHead) {
+    pulseRaw(pq[pqTail]);
+    pqTail = (pqTail + 1) % PQ_SIZE;
+  }
+  // Quiet line (sync or idle): the pending width is complete, decode it now.
+  if (pdHave && micros() - pulseLastUs > PULSE_IDLE_US) {
+    pdHave = false;
+    pulseWidth(pdPending);
+    if (msg.active && msg.bits) emitPulseMsg();
+  }
+}
+
+void pulseStart() {
+  pinMode(PIN_HTR_RX, INPUT);
+  pqHead = 0;
+  pqTail = 0;
+  pdHave = false;
+  msg.active = false;
+  pulseLastUs = micros();
+  attachInterrupt(PIN_HTR_RX, onPulseEdge, CHANGE);
+}
+
+void receiverStart() {
+  if (pulseMode)
+    pulseStart();
+  else
+    uartStart();
+}
+
+void receiverStop() {
+  if (pulseMode)
+    detachInterrupt(PIN_HTR_RX);
+  else
+    Serial1.end();
+}
+
+uint8_t autoBaudTries = 0;
+
 void maybeAutoBaud() {
-  if (autoBaudDone || bytesAtBaud < 60 || framesAtBaud < 6 || crcOkAtBaud > 0) return;
+  if (autoBaudDone || autoBaudTries >= 2) return;
+  if (bytesAtBaud < 60 || framesAtBaud < 6 || crcOkAtBaud > 0) return;
   if (lastAutoBaudMs && millis() - lastAutoBaudMs < AUTO_BAUD_RETRY_MS) return;
   lastAutoBaudMs = millis();
+  autoBaudTries++;
   busMark("auto-baud: no valid CRC yet, measuring the line");
   busDetectBaud(true);
 }
@@ -185,13 +375,19 @@ void maybeAutoBaud() {
 
 void busBegin(BusEntryCallback onEntry) {
   callback = onEntry;
-  stats.baud = 25000;  // community value for these heaters; checked by CRC and auto-baud
-  uartStart();
-  Serial.printf("Bus sniffer: GPIO%d, %lu baud 8N1, frame gap %lu us (listen only)\n", PIN_HTR_RX,
-                (unsigned long)stats.baud, (unsigned long)frameGapUs);
+  stats.baud = 25000;  // UART receiver only (Afterburner-style heaters)
+  receiverStart();
+  Serial.printf("Bus sniffer: GPIO%d, %s receiver (listen only)\n", PIN_HTR_RX,
+                pulseMode ? "pulse-length" : "UART");
 }
 
 void busPoll() {
+  if (pulseMode) {
+    pulsePoll();
+    if (digitalRead(PIN_LED) == LOW && ringCount && millis() - ring[(ringHead + ringCount - 1) % LOG_SIZE].ms > 30)
+      digitalWrite(PIN_LED, HIGH);
+    return;
+  }
   while (Serial1.available()) {
     uint8_t b = Serial1.read();
     uint32_t now = micros();
@@ -210,13 +406,23 @@ void busPoll() {
 
 void busSetBaud(uint32_t baud) {
   if (baud < 1200 || baud > 1000000) return;
+  receiverStop();
+  pulseMode = false;
   stats.baud = baud;
-  Serial1.end();
   uartStart();
   resetBaudBookkeeping();
   char note[48];
   snprintf(note, sizeof(note), "baud set to %lu", (unsigned long)baud);
   busMark(note);
+}
+
+void busSetPulseMode(bool on) {
+  if (on == pulseMode) return;
+  receiverStop();
+  pulseMode = on;
+  receiverStart();
+  resetBaudBookkeeping();
+  busMark(on ? "receiver: pulse-length code" : "receiver: UART");
 }
 
 void busSetGapMs(uint32_t ms) {
@@ -229,8 +435,8 @@ void busDetectBaud(bool apply) {
   uint32_t measured = measureBaud(edges);
   char note[96];
   if (!measured) {
-    snprintf(note, sizeof(note), "baud measure: %u edges, no result (bus quiet?)", (unsigned)edges);
-    uartStart();
+    snprintf(note, sizeof(note), "baud measure: %u edges, not UART-like (see /edges)", (unsigned)edges);
+    receiverStart();
     busMark(note);
     return;
   }
@@ -242,7 +448,7 @@ void busDetectBaud(bool apply) {
   if (apply && !same) {
     busSetBaud(measured);  // restarts the UART
   } else {
-    uartStart();
+    receiverStart();
     if (apply) autoBaudDone = true;  // baud is right; a CRC mismatch means the format differs
   }
 }
@@ -261,10 +467,75 @@ void busClearLog() {
   ringHead = ringCount = 0;
 }
 
+String busCaptureEdges(uint32_t ms) {
+  if (ms < 100) ms = 100;
+  if (ms > 10000) ms = 10000;
+  bool startHigh = digitalRead(PIN_HTR_RX);
+  uint32_t t0 = millis();
+  size_t n = captureEdges(ms);
+  uint32_t took = millis() - t0;
+  receiverStart();
+
+  String s;
+  s.reserve(12000);
+  s += "Edge capture on GPIO" + String(PIN_HTR_RX) + ": " + String(n) + " edges in " + String(took) +
+       " ms" + (n >= MAX_EDGES ? " (buffer full)" : "") + ", line " + (startHigh ? "HIGH" : "LOW") +
+       " at start, " + (digitalRead(PIN_HTR_RX) ? "HIGH" : "LOW") + " now\n";
+  if (n < 2) {
+    s += "No activity: the line stayed " + String(startHigh ? "HIGH (idle, or not connected)" : "LOW") + ".\n";
+    return s;
+  }
+
+  // Width histogram per level, in roughly logarithmic buckets.
+  static const uint32_t edgesUs[] = {5, 10, 20, 30, 45, 60, 90, 130, 200, 300, 450, 700, 1000,
+                                     1500, 2200, 3300, 5000, 7500, 11000, 16000, 25000, 40000,
+                                     60000, 100000, 200000, 0xFFFFFFFF};
+  constexpr size_t NB = sizeof(edgesUs) / sizeof(edgesUs[0]);
+  for (int lvl = 0; lvl < 2; ++lvl) {
+    uint32_t cnt[NB] = {}, mn[NB], mx[NB] = {};
+    uint64_t sum[NB] = {};
+    for (size_t b = 0; b < NB; ++b) mn[b] = 0xFFFFFFFF;
+    size_t total = 0;
+    for (size_t i = 1; i < n; ++i) {  // entry 0 is the time before the first edge
+      if (((edgeLog[i] & LEVEL_BIT) != 0) != (lvl == 1)) continue;
+      uint32_t w = edgeWidth(i);
+      size_t b = 0;
+      while (w >= edgesUs[b]) b++;
+      cnt[b]++;
+      sum[b] += w;
+      if (w < mn[b]) mn[b] = w;
+      if (w > mx[b]) mx[b] = w;
+      total++;
+    }
+    s += String("\n") + (lvl ? "HIGH" : "LOW") + " pulses: " + total + "\n";
+    s += "   width range (us)     count   min    avg    max\n";
+    for (size_t b = 0; b < NB; ++b) {
+      if (!cnt[b]) continue;
+      char line[80];
+      snprintf(line, sizeof(line), "   %7lu - %-8lu %7lu %6lu %6lu %6lu\n", b ? (unsigned long)edgesUs[b - 1] : 0UL,
+               (unsigned long)(edgesUs[b] == 0xFFFFFFFF ? 999999 : edgesUs[b]), (unsigned long)cnt[b],
+               (unsigned long)mn[b], (unsigned long)(sum[b] / cnt[b]), (unsigned long)mx[b]);
+      s += line;
+    }
+  }
+
+  // Raw sequence: level letter + width in us, in time order.
+  s += "\nSequence (L/H = level, width in us), first " + String(n > 600 ? 600 : n) + ":\n";
+  for (size_t i = 0; i < n && i < 600; ++i) {
+    s += (edgeLog[i] & LEVEL_BIT) ? 'H' : 'L';
+    s += String(edgeWidth(i));
+    s += (i % 12 == 11) ? '\n' : ' ';
+  }
+  s += "\n";
+  return s;
+}
+
 BusStats busStats() {
   stats.framingErrors = isrFramingErrors;
   stats.overflows = isrOverflows;
   stats.lineHigh = digitalRead(PIN_HTR_RX);
+  stats.pulseMode = pulseMode;
+  stats.pulseDrops = pqDrops;
   return stats;
 }
 
@@ -290,7 +561,10 @@ String timeText(const BusEntry &e) {
   }
   return buf;
 }
-const char *crcText(int8_t c) { return c == 1 ? "CRC ok" : c == 2 ? "CRC ok (LE)" : c == 0 ? "CRC BAD" : ""; }
+const char *crcText(const BusEntry &e) {
+  if (e.bits) return e.crc == 1 ? "ok" : "BROKEN";
+  return e.crc == 1 ? "CRC ok" : e.crc == 2 ? "CRC ok (LE)" : e.crc == 0 ? "CRC BAD" : "";
+}
 }  // namespace
 
 String busEntryHex(const BusEntry &e) {
@@ -307,7 +581,10 @@ String busEntryText(const BusEntry &e) {
   if (!e.len) return timeText(e) + "  ---- " + String((const char *)e.data) + " ----";
   String s = timeText(e);
   char head[40];
-  snprintf(head, sizeof(head), "  gap %8.1f ms  %2u B ", e.gapUs / 1000.0f, e.len);
+  if (e.bits)
+    snprintf(head, sizeof(head), "  gap %8.1f ms  %2u bits ", e.gapUs / 1000.0f, e.bits);
+  else
+    snprintf(head, sizeof(head), "  gap %8.1f ms  %2u B ", e.gapUs / 1000.0f, e.len);
   s += head;
   char b[4];
   for (size_t i = 0; i < e.len; ++i) {
@@ -315,7 +592,8 @@ String busEntryText(const BusEntry &e) {
     s += b;
   }
   s += "  ";
-  s += crcText(e.crc);
+  s += crcText(e);
+  if (e.repeat) s += "  (x" + String(e.repeat + 1) + " in a row)";
   return s;
 }
 
@@ -323,5 +601,6 @@ String busEntryCsv(const BusEntry &e) {
   String note = e.len ? "" : String((const char *)e.data);
   note.replace(",", ";");
   return String((unsigned long long)e.epochMs) + "," + e.ms + "," + e.gapUs + "," + e.len + "," +
-         (e.len ? busEntryHex(e) : "") + "," + (e.len ? String(e.crc) : "") + "," + note;
+         (e.len ? busEntryHex(e) : "") + "," + (e.len ? String(e.crc) : "") + "," + note + "," +
+         (e.bits ? String(e.bits) : "");
 }

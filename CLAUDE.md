@@ -3,7 +3,7 @@
 ESP Diesel Heater: ESP32 controller for a diesel (parking) heater.
 
 - **Toolchain:** PlatformIO + Arduino-ESP32 core 3.x, project in `firmware/` (env `supermini`, board `esp32-c3-devkitm-1`, USB console on the native USB-C, port COM3 on the dev PC)
-- **Board:** ESP32-C3 Super Mini (+ AHT10 temp/RH sensor, BSS138 4-ch level shifter) — target: Vevor heater, 3-wire "blue wire" controller bus, Home Assistant over Wi-Fi
+- **Board:** ESP32-C3 Super Mini (+ AHT10 temp/RH sensor, BSS138 4-ch level shifter) — target: Vevor heater, 3-wire controller bus (pulse-length code, see `docs/protocol.md`), Home Assistant over Wi-Fi
 - **Wiring:** `hardware/wiring.md` + `hardware/schematic.svg` (variant A: mains USB-C power) and `hardware/schematic-12v.svg` (variant B: from heater RED 12 V). Pins live only in `firmware/include/pins.h`.
 
 ## Layout
@@ -17,7 +17,7 @@ ESP Diesel Heater: ESP32 controller for a diesel (parking) heater.
 
 ## Running device
 
-- ESP at `192.168.50.225` (status page, `/frames`, `/frames.csv`, `/update`), node id `diesel_heater_d264`.
-- MQTT (Mosquitto on Home Assistant, 192.168.50.7): `diesel_heater_d264/state` (sensors), `/status` (online/offline), `/bus` (every frame and marker), `/cmd` (`mark <text>`, `detect`, `baud <n>`, `clear`).
+- ESP at `192.168.50.225` (status page, `/frames`, `/frames.csv`, `/edges` pulse timing, `/update`), node id `diesel_heater_d264`. The heater bus is a pulse-length code, not UART: see `docs/protocol.md`.
+- MQTT (Mosquitto on Home Assistant, 192.168.50.7): `diesel_heater_d264/state` (sensors), `/status` (online/offline), `/bus` (every frame and marker), `/cmd` (`mark <text>`, `mode pulse|uart`, `mqtt all|crc`, `detect`, `baud <n>`, `clear`).
 - Permanent bus log: Home Assistant appends every `/bus` message to `\\HOMEASSISTANT\share\diesel_heater\bus-YYYY-MM-DD.jsonl` (Samba; use the host name, not the IP: Windows keeps the login per server name). Analyse with `tools/analyze_bus.py <file>`.
 - Home Assistant itself is handled by the separate "Home Assistant" Claude session.
