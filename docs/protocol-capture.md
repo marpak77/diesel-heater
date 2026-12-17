@@ -44,8 +44,15 @@ Only when all five agree is the protocol "known". Until then the field map is a 
 ## Capture session (about 15 minutes)
 
 Add each marker **right after** doing the action. Use the marker box on
-`http://192.168.50.225/`, the Home Assistant marker buttons (once set up), or `m <text>` on
+`http://192.168.50.225/`, the Home Assistant marker buttons ("Heater log" tab), or `m <text>` on
 the USB console.
+
+The heater is normally run from the **Bluetooth phone app**, which talks to the controller
+(or to a BT module on the bus). Doing the steps in the app is fine: press the marker within
+a second or two of each tap, and put the values the app shows into the marker text
+(room temperature, voltage, fan, setpoint, error code). Those are the reference values
+for the reply bytes. If a step can also be done on the controller's own buttons, doing it
+once each way shows whether the app adds its own messages to the bus.
 
 | # | Do | Marker text |
 |---|---|---|
