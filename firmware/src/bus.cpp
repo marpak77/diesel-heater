@@ -213,7 +213,11 @@ uint32_t measureBaud(size_t &edges) {
 }
 
 // ---- Pulse receiver ----
-// The ISR only queues the width of each level; busPoll() decodes.
+// A hardware timer samples the line every 100 us. An up/down counter (0..8)
+// filters the samples: the level only flips after the counter runs all the way
+// to the other end, so noise spikes (glow plug, fan motor) anywhere in a pulse
+// are ignored and both edges get the same delay. The ISR queues the filtered
+// level widths; busPoll() decodes them.
 constexpr size_t PQ_SIZE = 512;
 uint32_t pq[PQ_SIZE];
 volatile size_t pqHead = 0, pqTail = 0;
@@ -221,17 +225,46 @@ volatile uint32_t pqDrops = 0;
 volatile uint32_t pulseLastUs = 0;
 bool pulseMode = true;
 
-void IRAM_ATTR onPulseEdge() {
-  uint32_t now = micros();
-  uint32_t w = now - pulseLastUs;
-  pulseLastUs = now;
-  size_t h = pqHead, n = (h + 1) % PQ_SIZE;
-  if (n == pqTail) {
-    pqDrops = pqDrops + 1;
-    return;
+constexpr uint32_t SAMPLE_US = 100;
+constexpr uint8_t INTEG_MAX = 8;
+hw_timer_t *sampleTimer = nullptr;
+volatile uint32_t sampleNo = 0, lastChangeSample = 0, noiseSamples = 0, filtEdges = 0;
+
+// Noise and broken-frame watch: every 10 s, work out the noise rate and, if
+// frames broke, take one raw pulse snapshot (at most every 10 min) for /edges?last=1.
+uint32_t watchStartMs = 0, watchNoise0 = 0, watchEdges0 = 0, watchBroken = 0, lastSnapMs = 0;
+uint32_t noisePerSec = 0;
+String lastSnapshot;
+volatile uint8_t integ = INTEG_MAX;
+volatile bool filtLevel = true;  // idle = HIGH
+
+void ARDUINO_ISR_ATTR onSample() {
+  bool hi = REG_READ(GPIO_IN_REG) & (1u << PIN_HTR_RX);
+  uint32_t no = sampleNo + 1;
+  sampleNo = no;
+  if (hi != filtLevel) noiseSamples = noiseSamples + 1;  // includes real edges (8 per edge)
+  uint8_t c = integ;
+  if (hi) {
+    if (c < INTEG_MAX) c++;
+  } else if (c) {
+    c--;
   }
-  pq[h] = w;
-  pqHead = n;
+  integ = c;
+  bool lvl = filtLevel;
+  if ((c == INTEG_MAX && !lvl) || (c == 0 && lvl)) {
+    filtLevel = !lvl;
+    filtEdges = filtEdges + 1;
+    uint32_t w = (no - lastChangeSample) * SAMPLE_US;
+    lastChangeSample = no;
+    pulseLastUs = micros();
+    size_t h = pqHead, n = (h + 1) % PQ_SIZE;
+    if (n == pqTail) {
+      pqDrops = pqDrops + 1;
+      return;
+    }
+    pq[h] = w;
+    pqHead = n;
+  }
 }
 
 constexpr uint32_t GLITCH_US = 200;          // edge bounce at a transition
@@ -267,6 +300,7 @@ void emitPulseMsg() {
   if (!e.len) e.len = 1;  // keep it a frame (len 0 means marker)
   memcpy(e.data, msg.data, e.len);
   e.crc = (msg.ok && msg.bits && msg.bits % 8 == 0) ? 1 : 0;
+  if (!e.crc) watchBroken++;
   stats.frames++;
   stats.bytes += msg.bits / 8;
   if (e.crc) stats.crcOk++;
@@ -342,7 +376,17 @@ void pulseStart() {
   pdHave = false;
   msg.active = false;
   pulseLastUs = micros();
-  attachInterrupt(PIN_HTR_RX, onPulseEdge, CHANGE);
+  integ = digitalRead(PIN_HTR_RX) ? INTEG_MAX : 0;
+  filtLevel = integ != 0;
+  lastChangeSample = sampleNo;
+  if (!sampleTimer) {
+    sampleTimer = timerBegin(1000000);  // 1 MHz tick
+    timerAttachInterrupt(sampleTimer, onSample);
+    timerAlarm(sampleTimer, SAMPLE_US, true, 0);
+  } else {
+    timerRestart(sampleTimer);
+    timerStart(sampleTimer);
+  }
 }
 
 void receiverStart() {
@@ -353,10 +397,11 @@ void receiverStart() {
 }
 
 void receiverStop() {
-  if (pulseMode)
-    detachInterrupt(PIN_HTR_RX);
-  else
+  if (pulseMode) {
+    if (sampleTimer) timerStop(sampleTimer);
+  } else {
     Serial1.end();
+  }
 }
 
 uint8_t autoBaudTries = 0;
@@ -384,6 +429,24 @@ void busBegin(BusEntryCallback onEntry) {
 void busPoll() {
   if (pulseMode) {
     pulsePoll();
+    if (millis() - watchStartMs >= 10000) {
+      uint32_t noise = noiseSamples, edges = filtEdges;
+      uint32_t d = noise - watchNoise0, real = (edges - watchEdges0) * INTEG_MAX;
+      noisePerSec = (d > real ? d - real : 0) * 1000 / (millis() - watchStartMs);
+      watchNoise0 = noise;
+      watchEdges0 = edges;
+      watchStartMs = millis();
+      uint32_t broken = watchBroken;
+      watchBroken = 0;
+      if (broken >= 3 && (!lastSnapMs || millis() - lastSnapMs > 600000)) {
+        lastSnapMs = millis();
+        lastSnapshot = busCaptureEdges(1500);  // pauses decoding for 1.5 s
+        char note[96];
+        snprintf(note, sizeof(note), "noise: %lu broken frames in 10 s, raw snapshot at /edges?last=1",
+                 (unsigned long)broken);
+        busMark(note);
+      }
+    }
     if (digitalRead(PIN_LED) == LOW && ringCount && millis() - ring[(ringHead + ringCount - 1) % LOG_SIZE].ms > 30)
       digitalWrite(PIN_LED, HIGH);
     return;
@@ -467,6 +530,8 @@ void busClearLog() {
   ringHead = ringCount = 0;
 }
 
+String busLastSnapshot() { return lastSnapshot.length() ? lastSnapshot : String("No noise snapshot yet.\n"); }
+
 String busCaptureEdges(uint32_t ms) {
   if (ms < 100) ms = 100;
   if (ms > 10000) ms = 10000;
@@ -536,6 +601,7 @@ BusStats busStats() {
   stats.lineHigh = digitalRead(PIN_HTR_RX);
   stats.pulseMode = pulseMode;
   stats.pulseDrops = pqDrops;
+  stats.noisePerSec = noisePerSec;
   return stats;
 }
 

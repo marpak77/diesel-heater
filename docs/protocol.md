@@ -1,56 +1,110 @@
 # Heater bus protocol (as measured on this Vevor heater)
 
-Status: **physical layer and framing confirmed; meaning of the values not yet known.**
-Measured 2026-12-17 on the BLUE wire (ESP listening through the BSS138, JP1 open).
+**Status (2026-12-19):**
+- Physical layer and framing: confirmed.
+- Main commands and status replies: confirmed by a marked capture session.
+- Temperature: confirmed against the phone app.
+- Still unknown: the meaning of a few rare messages.
+
+**Sources:**
+- Idle captures on 2026-12-17.
+- Marked session on 2026-12-19, 14:23–15:02: start, run, level up/down, stop, fan-only. The log is `\\HOMEASSISTANT\share\diesel_heater\bus-2026-12-19.jsonl`.
+- Reference values from the heater's Bluetooth app ("Heater5857").
+- The open-source project [lglaeser/VEVOR-CY29-ESPHome](https://github.com/lglaeser/VEVOR-CY29-ESPHome) documents the same protocol. Our capture agrees with it wherever both cover the same thing.
 
 ## Not the Afterburner protocol
 
-The common "blue wire" protocol (UART 25000 Bd, 24-byte frames starting 0x76 0x16,
-CRC-16/MODBUS) does **not** apply. At 25000 Bd the line decodes only as single 0x00
-bytes with framing errors, and no frame has a valid CRC.
+The common "blue wire" protocol does **not** apply. That protocol is UART at 25000 Bd, with 24-byte frames starting 0x76 0x16 and a CRC-16/MODBUS check. At 25000 Bd this bus decodes only as single 0x00 bytes with framing errors.
 
 ## Physical layer: pulse-length code
-
-Pulse timing from `http://192.168.50.225/edges` (3 s and 10 s captures):
 
 | Element | LOW | HIGH |
 |---|---|---|
 | Sync (start of message) | 30.0 ms | – |
-| Bit cell, one value | 4.0 ms | 8.0 ms |
-| Bit cell, other value | 8.0 ms | 4.0 ms |
+| Bit 1 | 4.0 ms | 8.0 ms |
+| Bit 0 | 8.0 ms | 4.0 ms |
 | End of message | – | 1.1–4 ms, then the next sync |
-| Pause between cycles | – | 300 ms |
+| Pause after each cycle | – | 300 ms |
 
-- After the sync, each bit is a 12 ms cell: HIGH first, then LOW.
-- The firmware counts **HIGH 8 ms + LOW 4 ms as 1** and HIGH 4 ms + LOW 8 ms as 0, most significant bit first. Both conventions are a guess; the inverted reading is equally possible until a known value (setpoint, voltage) confirms it.
+- After the sync, each bit is a 12 ms cell: HIGH first, then LOW. Bits are sent most significant bit first.
 - The idle line is HIGH.
-- Edges carry short bounces (6–7 µs spikes right at transitions). The decoder adds any width below 200 µs to the previous level.
-- Timing is very stable: ±30 µs on 4/8 ms halves.
+- Timing is very stable: ±30 µs.
+- The polarity is confirmed. Decoded this way, the voltage reads 13 V and the temperatures match the app.
+- **Noise:** while the glow plug and fan run, the line carries heavy spikes, and firmware 0.6 lost most messages.
+  - Firmware 0.7 samples every 100 µs through an up/down counter, which ignores short spikes. In simulation it decodes all messages with up to 1000 spikes/s of up to 50 µs.
+  - Not yet verified on a running heater.
 
-## Framing
+## Message structure
 
-The bus repeats one cycle about every 1.0 s:
+The controller sends a 1-byte command, and the heater answers with a 2-byte reply. The **high nibble of the reply says what kind of reply it is**:
+
+| Reply | Meaning |
+|---|---|
+| `2xxx` | status word (see below) |
+| `9xxx` | temperature: low 10 bits = NTC ADC value |
+| `Axxx` | supply voltage: low byte = volts (`A00D` = 13 V, `A00C` = 12 V) |
+| `3xxx` | fault (from lglaeser: `3001`–`3009`, `3003` = E-04 fuel pump). Not seen here yet |
+| `7xxx` | unknown (`7002`, `7003`, only around start-up and running) |
+
+At idle the cycle repeats every ~1.0 s: `B6 → 2xxx`, `BE → 9xxx`, then a 300 ms pause. `BD → Axxx` is sent now and then.
+
+## Commands (controller → heater)
+
+| Cmd | Meaning | Evidence |
+|---|---|---|
+| `B6` | status poll | every cycle |
+| `BE` | temperature request | every cycle |
+| `BD` | voltage request | occasional, reply `A00D` |
+| `B2` | power toggle: start / stop | 14:23:46 start, 14:44:44 start, 14:53:59 stop |
+| `B3` | level up | 14:51:26, `2C42` → `2C43` |
+| `B4` | level down | 14:52, `2C43` → `2C42` |
+| `B8` | fan-only (ventilation) toggle | 15:00:46 on, 15:02:14 off (not in any published table) |
+| `93` | probably "manual mode / set level" | sent when the app switched to "Ręcznie" (manual); heater went `2C46` → `2C42` |
+| `70` `71` `72` | unknown | only around start-up and running; may come from the Bluetooth module |
+
+**The setpoint never appears on the bus.** In constant-temperature mode the controller keeps the setpoint and measures room temperature itself. It runs its own thermostat by sending `B2`; the stop at 14:38:39 happened when ambient 18 °C rose above the setpoint of 16 °C.
+
+Room (ambient) temperature isn't on the bus either.
+
+## Status word `2xxx` (reply to `B6`)
+
+| Value | Phase |
+|---|---|
+| `200D` | standby; low nibble = supply voltage in volts (13 V) |
+| `2046` → `2846` → `2946` → `2D46` | start: request → fan → glow plug → glow + fuel |
+| `2C46` | running, constant-temperature mode (start to here: about 2 min 15 s) |
+| `2C42`, `2C43` | running in manual mode at level 3 and level 4, so the low nibble = level − 1 |
+| `24C0` → `2CC0` → `29C0` → `28C0` → `200D` | stop: 1 s → ~7 s → ~52 s with the glow plug on (burns off residue) → ~4.6 min fan cooling → standby. About 5.7 min in total |
+| `2082` → `2882` → `280D` → `200D` | fan-only on, running, then off |
+
+Bits 4–11 look like flags: `0x80` = fan, `0x10` = glow plug, matching lglaeser. The others aren't certain yet.
+
+## Temperature `9xxx` (reply to `BE`)
+
+The low 10 bits are an NTC ADC value. The formula below comes from sashko2000/diesel-heater-esphome; it was published for a similar heater and fits ours:
 
 ```
-B6        (8 bits)
-20 0D     (16 bits)
-BE        (8 bits)
-90 xx     (16 bits)   xx varied 0xC5 .. 0xB6 while the heater sat idle and cooled
-[300 ms idle]
+raw  = reply & 0x3FF
+T[K] = 4055.85 / (ln(1023 / raw - 1) + 12.0813)
 ```
 
-Reading so far: 8-bit messages are commands, presumably from the controller, and 16-bit messages are the replies from the heater.
-- The timing can't show who drives which message: both sides share the wire.
-- A capture with only the controller connected, or only the heater, would prove it.
+| App "temperatura skorupy" (case) | Bus | Decoded |
+|---|---|---|
+| 10 °C | `9064` (raw 100) | 10.4 °C |
+| 100 °C | `9307` (raw 775) | 97.5 °C |
+| 200 °C | `93E4` (raw 996) | 205.5 °C |
+| 236 °C | `93ED` (raw 1005) | 230.1 °C |
 
-Of 348 messages, 344 decoded with clean framing. The 4 broken ones were cut off at boot.
+The two readings during the fast cool-down at 14:41–14:44 were off by 20 °C or more. The app updates more slowly, and the marker was pressed after reading the app.
 
-## Still unknown
+## What this means for Phase 2
 
-What the 8-bit commands mean, and what each reply field holds (state, temperatures, voltage, setpoint, errors).
-These come from the capture session in `protocol-capture.md`. The things to look for:
-- which values change at each marker;
-- which values match the controller's display;
-- new commands appearing when buttons are pressed (ON, setpoint, mode).
+The controller has no direct control of fan speed or pump rate. It can only:
+- toggle power (`B2`);
+- step the level up and down (`B3`, `B4`);
+- toggle fan-only (`B8`);
+- poll status, temperature and voltage (`B6`, `BE`, `BD`).
 
-Analyse with `tools/analyze_bus.py <log> --changes` and `--decode`.
+The heater runs its own combustion control. An ESP replacing the controller would:
+- poll every second the same way;
+- do the thermostat itself with the AHT10 room temperature, using `B2` and the level commands.

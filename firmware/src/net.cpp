@@ -25,7 +25,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.6";
+constexpr const char *FW_VERSION = "0.7";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -86,7 +86,7 @@ String stateJson() {
   BusStats b = busStats();
   return String("{\"temperature\":") + num(current.tempC, 2) + ",\"humidity\":" + num(current.rh, 1) +
          ",\"rssi\":" + WiFi.RSSI() + ",\"bus_frames\":" + b.frames + ",\"bus_crc_ok\":" + b.crcOk +
-         ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + (b.pulseMode ? 0 : b.baud) + ",\"bus_mode\":\"" + (b.pulseMode ? "pulse" : "uart") + "\"" +
+         ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + (b.pulseMode ? 0 : b.baud) + ",\"bus_mode\":\"" + (b.pulseMode ? "pulse" : "uart") + "\",\"bus_noise\":" + b.noisePerSec +
          ",\"uptime_s\":" + millis() / 1000 + "}";
 }
 
@@ -182,6 +182,10 @@ void startServices() {
     web.send(303);
   });
   web.on("/edges", [] {
+    if (web.hasArg("last")) {
+      web.send(200, "text/plain; charset=utf-8", busLastSnapshot());
+      return;
+    }
     uint32_t ms = web.hasArg("ms") ? web.arg("ms").toInt() : 2000;
     web.send(200, "text/plain; charset=utf-8", busCaptureEdges(ms));
   });

@@ -21,6 +21,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
 import pathlib
 import statistics
 import sys
@@ -222,9 +223,39 @@ def u16(f, i):
     return (f[i] << 8) | f[i + 1]
 
 
+# Pulse-code meanings, confirmed by the marked capture of 2026-12-19 (docs/protocol.md)
+PULSE_CMDS = {0xB6: "poll", 0xBE: "temp?", 0xBD: "volts?", 0xB2: "POWER", 0xB3: "UP",
+              0xB4: "DOWN", 0xB8: "FAN-ONLY", 0x93: "manual?"}
+STATUS = {0x200: "standby", 0x204: "start req", 0x284: "start fan", 0x294: "glow",
+          0x2D4: "glow+fuel", 0x2C4: "running", 0x24C: "stop", 0x2CC: "stop, pump off",
+          0x29C: "stop, glow burn-off", 0x28C: "cooling", 0x208: "fan-only req", 0x288: "fan-only"}
+
+
+def reply_text(v):
+    kind = v >> 12
+    if kind == 0x9:
+        raw = v & 0x3FF
+        if 0 < raw < 1023:
+            t = 4055.85 / (math.log(1023 / raw - 1) + 12.0813) - 273.15
+            return f"case {t:.0f} C"
+    if kind == 0xA:
+        return f"{v & 0xFF} V"
+    if kind == 0x3:
+        return f"FAULT {v & 0xFF}"
+    if kind == 0x2:
+        name = STATUS.get(v >> 4, "status")
+        low = v & 0xF
+        if name == "standby":
+            return f"standby {low} V"
+        if name == "running" and low != 6:
+            return f"running level {low + 1}"
+        return name
+    return ""
+
+
 def decode_pulse(rows):
     """One line per bus cycle: each command with its reply, replies also as numbers."""
-    print("Pulse-code cycles: command -> reply (reply bytes also as unsigned and 16-bit values)")
+    print("Pulse-code cycles: command -> reply (meaning per docs/protocol.md)")
     line, t0 = [], None
     def flush():
         if line:
@@ -243,11 +274,11 @@ def decode_pulse(rows):
                 flush(); line.clear(); t0 = r["t"]
             if t0 is None:
                 t0 = r["t"]
-            line.append(f"{f.hex().upper()}{bad}")
+            name = PULSE_CMDS.get(f[0], "")
+            line.append(f"{f.hex().upper()}{bad}" + (f" {name}" if name not in ("", "poll", "temp?", "volts?") else ""))
         else:
-            nums = " ".join(str(b) for b in f)
-            word = f" ={int.from_bytes(f, 'big')}" if len(f) == 2 else ""
-            line[-1:] = [(line[-1] if line else "?") + f" -> {f.hex(' ').upper()}{bad} ({nums}{word})"]
+            meaning = reply_text(int.from_bytes(f, "big")) if len(f) == 2 else ""
+            line[-1:] = [(line[-1] if line else "?") + f" -> {f.hex().upper()}{bad}" + (f" ({meaning})" if meaning else "")]
     flush()
 
 

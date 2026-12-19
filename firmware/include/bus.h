@@ -32,6 +32,7 @@ struct BusStats {
   bool lineHigh = true;
   bool pulseMode = true;
   uint32_t pulseDrops = 0;  // edges lost because the queue was full
+  uint32_t noisePerSec = 0; // pulse mode: 100 us samples per second that disagreed with the filtered level
 };
 
 using BusEntryCallback = void (*)(const BusEntry &e);
@@ -47,6 +48,7 @@ void busClearLog();
 // Time every edge on the RX pin for `ms` milliseconds (UART paused) and describe
 // the pulse widths: shows whether the line carries UART bytes at all.
 String busCaptureEdges(uint32_t ms);
+String busLastSnapshot();                 // raw capture taken automatically when frames broke
 BusStats busStats();
 
 // Log access, oldest first. Returns false past the end.
