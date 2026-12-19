@@ -25,7 +25,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.7";
+constexpr const char *FW_VERSION = "0.8";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -52,7 +52,29 @@ uint32_t lastPublish = 0, lastMqttTry = 0;
 // Frames without a valid CRC are not sent to MQTT one by one (line noise can be
 // 50+ per second); a summary goes out every 10 s instead. "mqtt all" sends everything.
 constexpr uint32_t SKIPPED_SUMMARY_MS = 10000;
-bool publishAllFrames = false;
+// What goes to <node>/bus (the RAM log on the ESP always keeps everything):
+//  changes (default): markers, every command except the routine polls, each reply
+//    whose value changed (case temperature: by >= 2 C), plus one full cycle a minute
+//  valid: every message with clean framing / CRC;  all: also the broken ones
+enum class BusPublish { Changes, Valid, All };
+BusPublish busPublish = BusPublish::Changes;
+constexpr uint32_t FULL_CYCLE_MS = 60000;
+constexpr float TEMP_DEADBAND_C = 2.0f;
+
+// Case temperature from the 10-bit NTC value in a 9xxx reply (docs/protocol.md).
+float caseTempC(uint16_t reply) {
+  int raw = reply & 0x3FF;
+  if (raw <= 0 || raw >= 1023) return raw >= 1023 ? 999.0f : -99.0f;
+  return 4055.85f / (logf(1023.0f / raw - 1.0f) + 12.0813f) - 273.15f;
+}
+uint8_t lastCmd = 0;
+bool lastCmdSent = true;
+BusEntry lastCmdEntry;
+uint16_t lastReply[256];
+bool haveReply[256];
+uint32_t lastFullCycleMs = 0;
+bool fullCycle = false;
+bool publishAllFrames = false;  // BusPublish::All
 uint32_t skippedFrames = 0, skippedBytes = 0, lastSkippedSummary = 0;
 String skippedLastHex;
 uint32_t lastWebMs = 0;
@@ -104,9 +126,13 @@ void runCommand(String cmd) {
     busClearLog();
   } else if (cmd == "mode pulse" || cmd == "mode uart") {
     busSetPulseMode(cmd == "mode pulse");
-  } else if (cmd == "mqtt all" || cmd == "mqtt crc") {
-    publishAllFrames = cmd == "mqtt all";
-    busMark(publishAllFrames ? "MQTT: every frame" : "MQTT: CRC-ok frames + 10 s summary");
+  } else if (cmd == "mqtt all" || cmd == "mqtt crc" || cmd == "mqtt valid" || cmd == "mqtt changes") {
+    busPublish = cmd == "mqtt all" ? BusPublish::All : cmd == "mqtt changes" ? BusPublish::Changes : BusPublish::Valid;
+    publishAllFrames = busPublish == BusPublish::All;
+    memset(haveReply, 0, sizeof(haveReply));
+    busMark(busPublish == BusPublish::All     ? "MQTT: every frame"
+            : busPublish == BusPublish::Valid ? "MQTT: every valid frame + 10 s summary of broken ones"
+                                              : "MQTT: changes + one full cycle a minute");
   }
 }
 
@@ -351,14 +377,7 @@ void netLoop() {
 
 void netUpdate(const Telemetry &t) { current = t; }
 
-void netPublishBusEntry(const BusEntry &e) {
-  if (!mqtt.connected()) return;
-  if (e.len && e.crc <= 0 && !publishAllFrames) {
-    skippedFrames++;
-    skippedBytes += e.len;
-    skippedLastHex = busEntryHex(e);
-    return;
-  }
+void publishBusJson(const BusEntry &e) {
   String p = String("{\"t\":") + (unsigned long long)e.epochMs + ",\"up_ms\":" + e.ms;
   if (e.len) {
     p += String(",\"gap_us\":") + e.gapUs + ",\"len\":" + e.len + ",\"hex\":\"" + busEntryHex(e) +
@@ -371,6 +390,53 @@ void netPublishBusEntry(const BusEntry &e) {
   }
   p += "}";
   mqtt.publish(busTopic.c_str(), p.c_str(), false);
+}
+
+bool isRoutinePoll(uint8_t cmd) { return cmd == 0xB6 || cmd == 0xBE || cmd == 0xBD || cmd == 0x70; }
+
+void netPublishBusEntry(const BusEntry &e) {
+  if (!mqtt.connected()) return;
+  if (e.len && e.crc <= 0 && !publishAllFrames) {
+    skippedFrames++;
+    skippedBytes += e.len;
+    skippedLastHex = busEntryHex(e);
+    return;
+  }
+  if (busPublish != BusPublish::Changes || !e.len || e.bits == 0) {
+    publishBusJson(e);  // markers, UART frames and the other modes: as before
+    return;
+  }
+  if (e.bits == 8) {  // command
+    lastCmd = e.data[0];
+    if (lastCmd == 0xB6 && millis() - lastFullCycleMs >= FULL_CYCLE_MS) {
+      fullCycle = true;  // until the next B6
+      lastFullCycleMs = millis();
+    } else if (lastCmd == 0xB6) {
+      fullCycle = false;
+    }
+    lastCmdEntry = e;
+    lastCmdSent = fullCycle || !isRoutinePoll(lastCmd);
+    if (lastCmdSent) publishBusJson(e);
+    return;
+  }
+  // reply: publish when it differs from the last one to the same command
+  uint16_t v = e.len >= 2 ? (e.data[0] << 8) | e.data[1] : e.data[0];
+  bool changed = !haveReply[lastCmd];
+  if (!changed) {
+    uint16_t old = lastReply[lastCmd];
+    if ((v >> 12) == 0x9 && (old >> 12) == 0x9)
+      changed = fabsf(caseTempC(v) - caseTempC(old)) >= TEMP_DEADBAND_C;
+    else
+      changed = v != old;
+  }
+  if (!(changed || fullCycle || !isRoutinePoll(lastCmd))) return;
+  if (!lastCmdSent) {
+    publishBusJson(lastCmdEntry);  // keep the command in front of its reply
+    lastCmdSent = true;
+  }
+  publishBusJson(e);
+  lastReply[lastCmd] = v;
+  haveReply[lastCmd] = true;
 }
 
 void netPrintStatus() {
