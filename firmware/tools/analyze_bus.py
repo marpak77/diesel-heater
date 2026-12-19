@@ -74,7 +74,10 @@ def load(path: pathlib.Path):
                 continue
             if "note" in j:
                 continue  # test lines injected by hand, not from the ESP
-            t = j.get("t") or j.get("up_ms", 0)
+            t = j.get("t") or 0
+            if not t and "ha" in j:  # ESP clock not set yet (just after boot): use HA's receive time
+                t = int(dt.datetime.fromisoformat(j["ha"]).timestamp() * 1000)
+            t = t or j.get("up_ms", 0)
             if "mark" in j:
                 rows.append({"t": t, "mark": j["mark"]})
             elif "hex" in j:
