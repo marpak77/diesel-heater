@@ -72,6 +72,8 @@ def load(path: pathlib.Path):
                 j = json.loads(line[i:])
             except json.JSONDecodeError:
                 continue
+            if "note" in j:
+                continue  # test lines injected by hand, not from the ESP
             t = j.get("t") or j.get("up_ms", 0)
             if "mark" in j:
                 rows.append({"t": t, "mark": j["mark"]})
