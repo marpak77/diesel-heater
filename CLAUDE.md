@@ -10,14 +10,14 @@ ESP Diesel Heater: ESP32 controller for a diesel (parking) heater.
 
 - `firmware/` — PlatformIO project; Wi-Fi and MQTT login in `include/secrets.h` (git-ignored, copy from `secrets.example.h`)
   - On this PC, Windows Smart App Control blocks `pio.exe`, so run PlatformIO as a module: `%USERPROFILE%\.platformio\penv\Scripts\python.exe -m platformio run` (also `-t upload --upload-port COM3`).
-  - Over Wi-Fi (no USB): build, then `python tools/ota_upload.py` (posts `.pio/build/supermini/firmware.bin` to `http://192.168.50.225/update`, login = MQTT user from secrets.h).
+  - Over Wi-Fi (no USB): build, then `python tools/ota_upload.py` (posts `.pio/build/supermini/firmware.bin` to `http://192.168.50.14/update`, login = MQTT user from secrets.h).
   - `tools/analyze_bus.py` analyses bus captures (CSV from `/frames.csv` or the JSON-lines log from MQTT).
 - `hardware/` — schematics, PCB, datasheets
 - `docs/` — notes, decisions, measurements; `docs/protocol-capture.md` = how to capture and verify the heater protocol
 
 ## Running device
 
-- ESP at `192.168.50.225` (status page, `/frames`, `/frames.csv`, `/edges` pulse timing, `/update`), node id `diesel_heater_d264`. The heater bus is a pulse-length code, not UART: see `docs/protocol.md`.
+- ESP at `192.168.50.14` (static IP from `STATIC_IP` in secrets.h; MAC b8:1f:3f:fd:d2:64; status page, `/frames`, `/frames.csv`, `/edges` pulse timing, `/update`), node id `diesel_heater_d264`. The heater bus is a pulse-length code, not UART: see `docs/protocol.md`.
 - MQTT (Mosquitto on Home Assistant, 192.168.50.7): `diesel_heater_d264/state` (sensors), `/status` (online/offline), `/bus` (markers, commands, changed replies and one full cycle a minute; the ESP's own `/frames` keeps everything), `/cmd` (`mark <text>`, `mode pulse|uart`, `mqtt changes|valid|all`, `detect`, `baud <n>`, `clear`).
 - Permanent bus log: Home Assistant appends every `/bus` message to `\\HOMEASSISTANT\share\diesel_heater\bus-YYYY-MM-DD.jsonl` (Samba; use the host name, not the IP: Windows keeps the login per server name). Analyse with `tools/analyze_bus.py <file>`.
 - Home Assistant itself is handled by the separate "Home Assistant" Claude session.

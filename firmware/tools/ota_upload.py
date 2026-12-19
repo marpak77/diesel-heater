@@ -3,7 +3,7 @@
 Usage (from the firmware folder, after building):
     python tools/ota_upload.py [host] [firmware.bin]
 
-Defaults: host 192.168.50.225, .pio/build/supermini/firmware.bin.
+Defaults: host 192.168.50.14, .pio/build/supermini/firmware.bin.
 The login is the MQTT user/password from include/secrets.h (never printed).
 """
 import base64
@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
-host = sys.argv[1] if len(sys.argv) > 1 else "192.168.50.225"
+host = sys.argv[1] if len(sys.argv) > 1 else "192.168.50.14"
 binfile = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / ".pio/build/supermini/firmware.bin"
 
 secrets = (HERE / "include/secrets.h").read_text(encoding="utf-8")

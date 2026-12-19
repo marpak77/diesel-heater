@@ -317,6 +317,16 @@ void netBegin() {
         Serial.printf("Wi-Fi: disconnect reason %d\n", info.wifi_sta_disconnected.reason);
       },
       ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+#ifdef STATIC_IP
+  {
+    IPAddress ip, gw, mask, dns;
+    ip.fromString(STATIC_IP);
+    gw.fromString(STATIC_GATEWAY);
+    mask.fromString(STATIC_MASK);
+    dns.fromString(STATIC_DNS);
+    WiFi.config(ip, gw, mask, dns);  // fixed address instead of DHCP
+  }
+#endif
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   // Super Mini boards have a poorly matched antenna: full TX power often fails to connect.
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
