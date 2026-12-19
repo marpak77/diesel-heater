@@ -257,6 +257,8 @@ void mqttConnect() {
                    "{{ value_json.bus_errors }}", true);
   publishDiscovery("bus_baud", "Bus baud rate", "Bd", nullptr, nullptr,
                    "{{ value_json.bus_baud }}", true);
+  publishDiscovery("bus_noise", "Bus noise", "1/s", nullptr, "measurement",
+                   "{{ value_json.bus_noise | default(0) }}", true);
   mqtt.subscribe(cmdTopic.c_str());
   mqtt.publish(availTopic.c_str(), "online", true);
   publishState();
