@@ -1,5 +1,7 @@
 #include "net.h"
 
+#include "heater.h"
+
 #include <ESPmDNS.h>
 #include <HTTPUpdateServer.h>
 #include <PubSubClient.h>
@@ -25,7 +27,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.8";
+constexpr const char *FW_VERSION = "0.9";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -41,13 +43,15 @@ String stateTopic;  // <nodeId>/state  sensor values, retained
 String availTopic;  // <nodeId>/status online/offline, retained
 String busTopic;    // <nodeId>/bus    every frame and marker (JSON), not retained
 String cmdTopic;    // <nodeId>/cmd    commands: "mark <text>", "baud <n>", "detect", "clear"
+String heaterTopic; // <nodeId>/heater decoded heater state (JSON), retained, on change + every 60 s
 
 WebServer web(80);
 HTTPUpdateServer updater;
 WiFiClient mqttNet;
 PubSubClient mqtt(mqttNet);
 bool servicesStarted = false;
-uint32_t lastPublish = 0, lastMqttTry = 0;
+uint32_t lastPublish = 0, lastMqttTry = 0, lastHeaterPublish = 0;
+constexpr uint32_t HEATER_MIN_GAP_MS = 1000;  // at most one heater update a second
 
 // Frames without a valid CRC are not sent to MQTT one by one (line noise can be
 // 50+ per second); a summary goes out every 10 s instead. "mqtt all" sends everything.
@@ -142,6 +146,11 @@ void handleRoot() {
   String s = "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
              "<title>Diesel Heater</title><body style='font-family:sans-serif;max-width:46em'>"
              "<h2>Diesel Heater (Phase 1, listen only)</h2><table>";
+  const HeaterState &h = heaterState();
+  s += "<tr><td>Heater</td><td><b>" + String(h.state) + "</b> " + h.phase + " " + h.mode +
+       (h.level ? " level " + String(h.level) : String("")) + ", case " + num(h.caseTempC, 1) + " &deg;C, " +
+       (h.volts ? String(h.volts) + " V" : String("? V")) + (h.fault ? ", fault " + String(h.fault) : String("")) +
+       " (panel: " + h.master + ")</td></tr>";
   s += "<tr><td>Temperature</td><td>" + num(current.tempC, 2) + " &deg;C</td></tr>";
   s += "<tr><td>Humidity</td><td>" + num(current.rh, 1) + " %</td></tr>";
   s += "<tr><td>Bus</td><td>" + (b.pulseMode ? String("pulse-length code") : String(b.baud) + " baud UART") +
@@ -195,6 +204,7 @@ void startServices() {
   });
   web.on("/", handleRoot);
   web.on("/json", [] { web.send(200, "application/json", stateJson()); });
+  web.on("/heater", [] { web.send(200, "application/json", heaterJson()); });
   web.on("/frames", [] { sendLog(false); });
   web.on("/frames.csv", [] { sendLog(true); });
   web.on("/mark", [] {
@@ -223,13 +233,16 @@ void startServices() {
 }
 
 // ---- Home Assistant MQTT discovery ----
+// srcTopic: nullptr = <node>/state; extra: more JSON members, each ending with ","
 void publishDiscovery(const char *key, const char *name, const char *unit, const char *devClass,
-                      const char *stateClass, const char *valueTpl, bool diagnostic) {
+                      const char *stateClass, const char *valueTpl, bool diagnostic,
+                      const String *srcTopic = nullptr, const char *extra = "") {
   String topic = String("homeassistant/sensor/") + nodeId + "/" + key + "/config";
   String p = "{";
   p += "\"name\":\"" + String(name) + "\",";
   p += "\"unique_id\":\"" + nodeId + "_" + key + "\",";
-  p += "\"state_topic\":\"" + stateTopic + "\",";
+  p += "\"state_topic\":\"" + (srcTopic ? *srcTopic : stateTopic) + "\",";
+  p += extra;
   p += "\"value_template\":\"" + String(valueTpl) + "\",";
   p += "\"availability_topic\":\"" + availTopic + "\",";
   if (unit) p += "\"unit_of_measurement\":\"" + String(unit) + "\",";
@@ -285,9 +298,26 @@ void mqttConnect() {
                    "{{ value_json.bus_baud }}", true);
   publishDiscovery("bus_noise", "Bus noise", "1/s", nullptr, "measurement",
                    "{{ value_json.bus_noise | default(0) }}", true);
+  // Heater, decoded from the bus (stage 1: listen only)
+  String stateExtra = "\"options\":[\"standby\",\"starting\",\"running\",\"stopping\",\"fan_only\","
+                      "\"fault\",\"no_reply\",\"unknown\"],\"json_attributes_topic\":\"" + heaterTopic + "\",";
+  publishDiscovery("heater_state", "State", nullptr, "enum", nullptr, "{{ value_json.state }}", false, &heaterTopic,
+                   stateExtra.c_str());
+  publishDiscovery("heater_level", "Level", nullptr, nullptr, nullptr, "{{ value_json.level }}", false, &heaterTopic);
+  publishDiscovery("heater_case_temp", "Case temperature", "°C", "temperature", "measurement",
+                   "{{ value_json.case_temp }}", false, &heaterTopic);
+  publishDiscovery("heater_voltage", "Supply voltage", "V", "voltage", "measurement", "{{ value_json.voltage }}",
+                   false, &heaterTopic);
+  publishDiscovery("heater_fault", "Fault", nullptr, nullptr, nullptr, "{{ value_json.fault }}", false,
+                   &heaterTopic);
+  publishDiscovery("heater_status_word", "Status word", nullptr, nullptr, nullptr, "{{ value_json.status }}", true,
+                   &heaterTopic);
+  publishDiscovery("heater_bus_master", "Bus master", nullptr, nullptr, nullptr, "{{ value_json.master }}", true,
+                   &heaterTopic);
   mqtt.subscribe(cmdTopic.c_str());
   mqtt.publish(availTopic.c_str(), "online", true);
   publishState();
+  lastHeaterPublish = 0;  // send the heater state right away
 #endif
 }
 
@@ -303,6 +333,7 @@ void netBegin() {
   availTopic = nodeId + "/status";
   busTopic = nodeId + "/bus";
   cmdTopic = nodeId + "/cmd";
+  heaterTopic = nodeId + "/heater";
   Serial.printf("Node id: %s (MQTT client id and topic prefix)\n", nodeId.c_str());
 
   if (!wifiConfigured()) {
@@ -372,6 +403,12 @@ void netLoop() {
   }
   mqtt.loop();
   if (millis() - lastPublish >= PUBLISH_PERIOD_MS) publishState();
+  if (lastHeaterPublish == 0 || millis() - lastHeaterPublish >= PUBLISH_PERIOD_MS ||
+      (millis() - lastHeaterPublish >= HEATER_MIN_GAP_MS && heaterTakeChange())) {
+    heaterTakeChange();
+    mqtt.publish(heaterTopic.c_str(), heaterJson().c_str(), true);
+    lastHeaterPublish = millis() | 1;
+  }
   if (skippedFrames && millis() - lastSkippedSummary >= SKIPPED_SUMMARY_MS) {
     lastSkippedSummary = millis();
     timeval tv;

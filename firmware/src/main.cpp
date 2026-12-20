@@ -1,10 +1,11 @@
-// ESP Diesel Heater, Phase 1 firmware: listen only.
+// ESP Diesel Heater firmware 0.9: listen only (Phase 2 stage 1: heater state decoded for HA).
 //
 // - Reads the AHT10 (temperature, humidity) every 30 s.
 // - Sniffs the heater's BLUE wire on GPIO3 (UART1 RX only, TX never configured):
 //   frames are split by idle gaps, CRC-checked, kept in a RAM log, sent to MQTT
 //   and printed here. The baud rate is checked and corrected by itself (bus.cpp).
 // - Wi-Fi, Home Assistant (MQTT discovery), web page and OTA updates: net.cpp.
+// - heater.cpp decodes the bus into the heater state (MQTT <node>/heater, web /heater).
 //
 // USB console commands (115200, end with Enter):
 //   h          help
@@ -20,6 +21,7 @@
 
 #include "aht10.h"
 #include "bus.h"
+#include "heater.h"
 #include "net.h"
 #include "pins.h"
 
@@ -139,7 +141,10 @@ void setup() {
     Serial.println("AHT10: not found at 0x38");
 
   netBegin();
-  busBegin(netPublishBusEntry);
+  busBegin([](const BusEntry &e) {
+    heaterOnFrame(e);
+    netPublishBusEntry(e);
+  });
   printHelp();
   readSensorAndReport();
 }
@@ -147,6 +152,7 @@ void setup() {
 void loop() {
   static uint32_t lastStatus = 0;
   busPoll();
+  heaterLoop();
   netLoop();
   consolePoll();
   if (millis() - lastStatus >= STATUS_PERIOD_MS) {
