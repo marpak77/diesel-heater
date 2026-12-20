@@ -1,6 +1,11 @@
 # Phase 2: the ESP controls the heater (design proposal)
 
-Status: proposal, 2026-12-20. Nothing here is built yet.
+Status: approved 2026-12-20. **Stage 1 is built** (firmware 0.9, `src/heater.cpp`): the read-only sensors below, decoded from the panel's traffic. Stage 2 (the command entities, Control switch and failsafes) is not built yet.
+
+Stage 1 details:
+- `level` is `null` when the status word's low nibble is 6. That happens in the panel's constant-temperature mode (`2C46`), which the JSON reports as `"mode":"auto"`. Manual levels 1–6 come with `"mode":"manual"`.
+- The State sensor carries the whole JSON as attributes: `phase` (e.g. "glow plug burn-off", "fan cooling"), `mode`, `status`, `run_info` (7xxx reply, meaning unknown).
+- The decoding rules were checked against the whole marked session of 2026-12-19.
 
 ## Decisions
 
