@@ -1,4 +1,4 @@
-// ESP Diesel Heater firmware 0.9: listen only (Phase 2 stage 1: heater state decoded for HA).
+// ESP Diesel Heater firmware 0.10: heater state for HA, and (Phase 2) control of the heater.
 //
 // - Reads the AHT10 (temperature, humidity) every 30 s.
 // - Sniffs the heater's BLUE wire on GPIO3 (UART1 RX only, TX never configured):
@@ -6,6 +6,8 @@
 //   and printed here. The baud rate is checked and corrected by itself (bus.cpp).
 // - Wi-Fi, Home Assistant (MQTT discovery), web page and OTA updates: net.cpp.
 // - heater.cpp decodes the bus into the heater state (MQTT <node>/heater, web /heater).
+// - control.cpp: the ESP as bus master, only when Control is on, the panel is gone
+//   and our frames read back (docs/phase2-control.md).
 //
 // USB console commands (115200, end with Enter):
 //   h          help
@@ -21,6 +23,7 @@
 
 #include "aht10.h"
 #include "bus.h"
+#include "control.h"
 #include "heater.h"
 #include "net.h"
 #include "pins.h"
@@ -66,8 +69,10 @@ void readSensorAndReport() {
   if (!aht.present()) aht.begin();  // retry, e.g. after fixing a loose wire
   if (aht.present() && aht.read(lastTemp, lastRh))
     Serial.printf("AHT10: %.2f C, %.1f %%RH\n", lastTemp, lastRh);
-  else
+  else {
+    lastTemp = lastRh = NAN;  // no stale reading: the control failsafe must see the sensor fail
     Serial.println("AHT10: not responding (check VIN=3V3, GND, SCL=GPIO6, SDA=GPIO7)");
+  }
 
   BusStats b = busStats();
   Serial.printf("Bus: %lu baud, %lu bytes, %lu frames (CRC ok %lu, bad %lu), framing errors %lu, "
@@ -130,9 +135,9 @@ void setup() {
 
   pinMode(PIN_LED, OUTPUT);
   digitalWrite(PIN_LED, HIGH);  // off
-  pinMode(PIN_HTR_TX, INPUT);   // Phase 1: TX stays high-impedance
+  pinMode(PIN_HTR_TX, INPUT);   // high impedance until control.cpp enables the transmitter
 
-  Serial.println("\n=== ESP Diesel Heater: Phase 1, listen only ===");
+  Serial.println("\n=== ESP Diesel Heater ===");
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   if (aht.begin())
@@ -141,8 +146,9 @@ void setup() {
     Serial.println("AHT10: not found at 0x38");
 
   netBegin();
+  controlBegin();  // TX stays off unless Control was switched on before
   busBegin([](const BusEntry &e) {
-    heaterOnFrame(e);
+    heaterOnFrame(e, controlOnFrame(e));
     netPublishBusEntry(e);
   });
   printHelp();
@@ -153,6 +159,7 @@ void loop() {
   static uint32_t lastStatus = 0;
   busPoll();
   heaterLoop();
+  controlLoop(lastTemp, netMqttConnected());
   netLoop();
   consolePoll();
   if (millis() - lastStatus >= STATUS_PERIOD_MS) {

@@ -1,5 +1,5 @@
 // Heater state decoded from the bus traffic (docs/protocol.md, docs/phase2-control.md).
-// Stage 1: listen only. The ESP decodes what the panel's polls return.
+// The replies are decoded the same way whoever polls: the panel, or the ESP (control.cpp).
 #pragma once
 #include <Arduino.h>
 
@@ -18,7 +18,7 @@ struct HeaterState {
   const char *master = "none";    // who sends the commands: panel, esp, none
 };
 
-void heaterOnFrame(const BusEntry &e);  // feed every bus frame
+void heaterOnFrame(const BusEntry &e, bool ours);  // every bus frame; ours = echo of our own command
 void heaterLoop();                      // timeouts (no traffic / no reply)
 const HeaterState &heaterState();
 // True once when something worth publishing changed (state, level, volts, fault,

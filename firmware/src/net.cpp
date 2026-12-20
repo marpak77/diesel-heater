@@ -1,5 +1,6 @@
 #include "net.h"
 
+#include "control.h"
 #include "heater.h"
 
 #include <ESPmDNS.h>
@@ -27,7 +28,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.9";
+constexpr const char *FW_VERSION = "0.10";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -44,6 +45,7 @@ String availTopic;  // <nodeId>/status online/offline, retained
 String busTopic;    // <nodeId>/bus    every frame and marker (JSON), not retained
 String cmdTopic;    // <nodeId>/cmd    commands: "mark <text>", "baud <n>", "detect", "clear"
 String heaterTopic; // <nodeId>/heater decoded heater state (JSON), retained, on change + every 60 s
+                    // <nodeId>/heater/{power,level,fan,control}/set: commands from HA
 
 WebServer web(80);
 HTTPUpdateServer updater;
@@ -128,6 +130,22 @@ void runCommand(String cmd) {
     busDetectBaud(true);
   } else if (cmd == "clear") {
     busClearLog();
+  } else if (cmd == "control on" || cmd == "control off") {
+    controlEnable(cmd == "control on");
+  } else if (cmd == "power on" || cmd == "power off") {
+    busMark(("cmd: " + controlPower(cmd == "power on")).c_str());
+  } else if (cmd.startsWith("level ")) {
+    String a = cmd.substring(6);
+    a.trim();
+    a.toUpperCase();
+    busMark(("cmd: " + (a == "UP" ? controlLevelStep(1) : a == "DOWN" ? controlLevelStep(-1) : controlLevel(a.toInt()))).c_str());
+  } else if (cmd == "fan on" || cmd == "fan off") {
+    busMark(("cmd: " + controlFan(cmd == "fan on")).c_str());
+  } else if (cmd.startsWith("poll pause ")) {
+    busMark(("cmd: " + controlPause(cmd.substring(11).toInt())).c_str());
+  } else if (cmd.startsWith("send ")) {
+    long v = strtol(cmd.substring(5).c_str(), nullptr, 16);
+    busMark(("cmd: " + (v > 0 && v < 256 ? controlSendRaw((uint8_t)v) : String("ignored: send <hex byte>"))).c_str());
   } else if (cmd == "mode pulse" || cmd == "mode uart") {
     busSetPulseMode(cmd == "mode pulse");
   } else if (cmd == "mqtt all" || cmd == "mqtt crc" || cmd == "mqtt valid" || cmd == "mqtt changes") {
@@ -145,12 +163,12 @@ void handleRoot() {
   BusStats b = busStats();
   String s = "<!DOCTYPE html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
              "<title>Diesel Heater</title><body style='font-family:sans-serif;max-width:46em'>"
-             "<h2>Diesel Heater (Phase 1, listen only)</h2><table>";
+             "<h2>Diesel Heater</h2><table>";
   const HeaterState &h = heaterState();
   s += "<tr><td>Heater</td><td><b>" + String(h.state) + "</b> " + h.phase + " " + h.mode +
        (h.level ? " level " + String(h.level) : String("")) + ", case " + num(h.caseTempC, 1) + " &deg;C, " +
        (h.volts ? String(h.volts) + " V" : String("? V")) + (h.fault ? ", fault " + String(h.fault) : String("")) +
-       " (panel: " + h.master + ")</td></tr>";
+       " (bus master: " + h.master + ", control: " + controlStatus() + ")</td></tr>";
   s += "<tr><td>Temperature</td><td>" + num(current.tempC, 2) + " &deg;C</td></tr>";
   s += "<tr><td>Humidity</td><td>" + num(current.rh, 1) + " %</td></tr>";
   s += "<tr><td>Bus</td><td>" + (b.pulseMode ? String("pulse-length code") : String(b.baud) + " baud UART") +
@@ -257,6 +275,17 @@ void publishDiscovery(const char *key, const char *name, const char *unit, const
   mqtt.publish(topic.c_str(), p.c_str(), true);
 }
 
+// Any HA component (switch, number, button...). body: its own members, each ending with ",".
+void publishEntity(const char *component, const char *key, const char *name, const String &body,
+                   const char *category = nullptr) {
+  String topic = String("homeassistant/") + component + "/" + nodeId + "/" + key + "/config";
+  String p = "{\"name\":\"" + String(name) + "\",\"unique_id\":\"" + nodeId + "_" + key + "\"," + body +
+             "\"availability_topic\":\"" + availTopic + "\",";
+  if (category) p += "\"entity_category\":\"" + String(category) + "\",";
+  p += "\"device\":{\"identifiers\":[\"" + nodeId + "\"]}}";  // full device info comes with the sensors
+  mqtt.publish(topic.c_str(), p.c_str(), true);
+}
+
 void publishState() {
   if (!mqtt.connected()) return;
   mqtt.publish(stateTopic.c_str(), stateJson().c_str(), true);
@@ -266,7 +295,21 @@ void publishState() {
 void onMqttMessage(char *topic, byte *payload, unsigned int len) {
   String cmd;
   for (unsigned int i = 0; i < len; ++i) cmd += (char)payload[i];
-  if (cmdTopic == topic) runCommand(cmd);
+  if (cmdTopic == topic) {
+    runCommand(cmd);
+    return;
+  }
+  String t = topic;
+  if (!t.startsWith(heaterTopic + "/") || !t.endsWith("/set")) return;
+  String what = t.substring(heaterTopic.length() + 1, t.length() - 4);
+  cmd.trim();
+  cmd.toUpperCase();
+  bool on = cmd == "ON";
+  if (what == "control") runCommand(on ? "control on" : "control off");
+  else if (what == "power") runCommand(on ? "power on" : "power off");
+  else if (what == "fan") runCommand(on ? "fan on" : "fan off");
+  else if (what == "level") runCommand("level " + cmd);
+  lastHeaterPublish = 0;  // show the result quickly
 }
 
 void mqttConnect() {
@@ -314,7 +357,37 @@ void mqttConnect() {
                    &heaterTopic);
   publishDiscovery("heater_bus_master", "Bus master", nullptr, nullptr, nullptr, "{{ value_json.master }}", true,
                    &heaterTopic);
+  publishDiscovery("heater_control_status", "Control status", nullptr, nullptr, nullptr,
+                   "{{ value_json.control_status }}", true, &heaterTopic);
+  publishDiscovery("heater_last_cmd", "Last command", nullptr, nullptr, nullptr,
+                   "{{ value_json.last_cmd }}", true, &heaterTopic);
+  // Commands (stage 2). They do nothing unless Control is on and the ESP is the bus master.
+  String st = "\"state_topic\":\"" + heaterTopic + "\",";
+  publishEntity("switch", "heater_power", "Power",
+                st + "\"command_topic\":\"" + heaterTopic + "/power/set\","
+                     "\"value_template\":\"{{ 'ON' if value_json.state in ['starting','running'] else 'OFF' }}\","
+                     "\"icon\":\"mdi:fire\",");
+  publishEntity("number", "heater_level_setting", "Level setting",
+                st + "\"command_topic\":\"" + heaterTopic + "/level/set\","
+                     "\"value_template\":\"{{ value_json.level }}\",\"min\":1,\"max\":6,\"step\":1,"
+                     "\"mode\":\"slider\",\"icon\":\"mdi:speedometer\",");
+  publishEntity("button", "heater_level_up", "Level up",
+                "\"command_topic\":\"" + heaterTopic + "/level/set\",\"payload_press\":\"UP\","
+                "\"icon\":\"mdi:chevron-up\",");
+  publishEntity("button", "heater_level_down", "Level down",
+                "\"command_topic\":\"" + heaterTopic + "/level/set\",\"payload_press\":\"DOWN\","
+                "\"icon\":\"mdi:chevron-down\",");
+  publishEntity("switch", "heater_fan_only", "Fan only",
+                st + "\"command_topic\":\"" + heaterTopic + "/fan/set\","
+                     "\"value_template\":\"{{ 'ON' if value_json.state == 'fan_only' else 'OFF' }}\","
+                     "\"icon\":\"mdi:fan\",");
+  publishEntity("switch", "heater_control", "Control",
+                st + "\"command_topic\":\"" + heaterTopic + "/control/set\","
+                     "\"value_template\":\"{{ 'ON' if value_json.control else 'OFF' }}\","
+                     "\"icon\":\"mdi:remote\",",
+                "config");
   mqtt.subscribe(cmdTopic.c_str());
+  mqtt.subscribe((heaterTopic + "/+/set").c_str());
   mqtt.publish(availTopic.c_str(), "online", true);
   publishState();
   lastHeaterPublish = 0;  // send the heater state right away
@@ -485,6 +558,8 @@ void netPublishBusEntry(const BusEntry &e) {
   lastReply[lastCmd] = v;
   haveReply[lastCmd] = true;
 }
+
+bool netMqttConnected() { return mqtt.connected(); }
 
 void netPrintStatus() {
   if (!wifiConfigured()) return;

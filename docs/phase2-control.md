@@ -1,6 +1,10 @@
-# Phase 2: the ESP controls the heater (design proposal)
+# Phase 2: the ESP controls the heater
 
-Status: approved 2026-12-20. **Stage 1 is built** (firmware 0.9, `src/heater.cpp`): the read-only sensors below, decoded from the panel's traffic. Stage 2 (the command entities, Control switch and failsafes) is not built yet.
+Status, 2026-12-20:
+- **Stage 1 is built** (firmware 0.9, `src/heater.cpp`): the read-only sensors below, decoded from the panel's traffic.
+- **Stage 2 is built** (firmware 0.10, `src/control.cpp`, transmitter in `src/bus.cpp`).
+  - **Tested** with the panel still connected and JP1 open: with Control on, the ESP saw the panel within 2 s, stayed silent (status `panel`) and ignored commands.
+  - **Not tested yet:** transmitting, and the heater's response to the ESP. That needs the rewiring, then the first-run test below.
 
 Stage 1 details:
 - `level` is `null` when the status word's low nibble is 6. That happens in the panel's constant-temperature mode (`2C46`), which the JSON reports as `"mode":"auto"`. Manual levels 1–6 come with `"mode":"manual"`.
@@ -28,6 +32,45 @@ The transmit path is already on the board: GPIO4 → JP1 → D4 (BAT43, cathode 
 
 To switch back: turn Control off, remove JP1, reconnect the panel.
 
+## First run after the rewiring (heater in standby)
+
+Watch `http://192.168.50.14/frames?n=40` and the State / Control status sensors.
+
+1. Control on: status goes `waiting` → `active` after 3 s of quiet bus.
+   - The log shows the ESP's own `B6`, `BE` and `BD` with the heater's replies, and `master: esp`.
+   - If it goes `tx_fault` instead: check JP1 and D4 (cathode towards GPIO4).
+2. Poll-loss test in standby: send `poll pause 30` to `/cmd`. Note what the heater does without polls, and whether it answers normally afterwards.
+3. Fan-only on, then off: `B8` both times, `2082 → 2882`, then `280D → 200D`.
+4. Power on: `B2`, then starting.
+   - If the heater starts in thermostat mode (status `2046`, B6 answered with `7xxx`), the ESP adds the `70` poll and sends `93` once it is running, to switch to manual.
+   - Check that the level becomes known.
+5. Level up/down, then power off: the stop runs ~6 min to `200D`.
+6. Poll-loss test while running (optional, short: `poll pause 20`). It shows whether the heater stops on its own if the ESP dies.
+
+## How the ESP polls (stage 2)
+
+- **Cycle, imitating the panel:** `B6`, then `BE` (every 10th cycle `BD`), then a 300 ms pause. That is about 1 s per cycle, the same as the panel in standby and in manual mode.
+  - When `B6` is answered with `7xxx` (heater in the panel's thermostat mode), the ESP adds `70` after a 650 ms gap, as the panel does, because the status word comes with `70` in that mode.
+- **Commands:**
+  - Each command (`B2`, `B3`, `B4`, `B8`, `93`) goes into the cycle after `B6`.
+  - `B2`/`B8`/`93` are retried at most 3 times, 6 s apart, and only while the status shows no effect.
+  - Level steps are 2.5 s apart, at most 8 per request.
+- **Before every frame** the line must have been HIGH for 5 ms.
+  - If it stays busy for 1.5 s, or a valid command arrives that the ESP did not send, the ESP stops at once (status `panel`). It resumes after 3 s of silence.
+  - Three missing or garbled echoes of its own frames in a row give `tx_fault`, with a retry after 30 s.
+- **The Control setting is stored in flash.** After a restart the ESP takes the bus back within ~3 s; it never sends `B2` at boot.
+- **While Control is active**, `/edges`, baud and receiver-mode changes are refused, and so is the automatic noise snapshot: each would stop the polling.
+
+`/cmd` commands (MQTT `diesel_heater_d264/cmd`):
+- `control on|off`
+- `power on|off`
+- `level <1-6>|up|down`
+- `fan on|off`
+- `poll pause <1-300>` (test)
+- `send <hex>` (one raw command, test)
+
+Everything except `control` is refused unless the status is `active`.
+
 ## Home Assistant interface (MQTT discovery, device "Diesel Heater")
 
 The heater data has its own topic, published on every change plus once a minute. The existing `/state` keeps its 1-minute rhythm.
@@ -53,6 +96,8 @@ The heater data has its own topic, published on every change plus once a minute.
 | `button.diesel_heater_level_up` / `_level_down` | button | one `B3` / `B4` |
 | `switch.diesel_heater_fan_only` | switch | `B8`, only from standby |
 | `switch.diesel_heater_control` | switch, config | transmitting allowed; default off |
+| `sensor.diesel_heater_control_status` | text, diagnostic | `off`, `waiting`, `panel`, `active`, `paused`, `tx_fault` |
+| `sensor.diesel_heater_last_command` | text, diagnostic | last command other than the polls (hex); `last_cmd_by` in the JSON says panel or esp |
 
 Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, `UP` or `DOWN`), `.../fan/set`, `.../control/set`.
 

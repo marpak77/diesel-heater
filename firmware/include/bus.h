@@ -1,4 +1,4 @@
-// Heater bus sniffer (Phase 1, listen only): receives the BLUE wire on GPIO3 and
+// Heater bus receiver and (Phase 2) transmitter: receives the BLUE wire on GPIO3 and
 // keeps the last frames in a RAM log. Two receivers:
 //  - pulse (default): this Vevor heater's pulse-length code. 30 ms LOW sync, then
 //    12 ms bit cells (HIGH 8 ms + LOW 4 ms = 1, HIGH 4 ms + LOW 8 ms = 0), MSB first.
@@ -50,6 +50,14 @@ void busClearLog();
 String busCaptureEdges(uint32_t ms);
 String busLastSnapshot();                 // raw capture taken automatically when frames broke
 BusStats busStats();
+
+// Transmitter (Phase 2): plays one command byte as a pulse-length frame on GPIO4
+// (open-drain). While enabled, baud/mode changes and edge captures are refused.
+void busTxEnable(bool on);
+bool busTxEnabled();
+bool busTxBusy();
+bool busSend(uint8_t cmd);           // false if disabled or still sending
+bool busLineIdle(uint32_t us);       // line HIGH and no edge for this long
 
 // Log access, oldest first. Returns false past the end.
 size_t busLogCount();

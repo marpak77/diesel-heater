@@ -1,5 +1,7 @@
 #include "heater.h"
 
+#include "control.h"
+
 namespace {
 
 constexpr uint32_t NO_TRAFFIC_MS = 10000;  // no commands for this long: nobody polls
@@ -11,6 +13,9 @@ uint8_t lastCmd = 0;
 uint32_t lastCmdMs = 0, lastReplyMs = 0;
 bool changed = true;
 float publishedTemp = NAN;
+const char *publishedControl = "";
+uint8_t lastAction = 0;  // last command other than the routine polls
+bool lastActionOurs = false;
 
 void set(const char *&field, const char *v) {
   if (strcmp(field, v)) {
@@ -74,12 +79,18 @@ void decodeStatus(uint16_t v) {
 
 }  // namespace
 
-void heaterOnFrame(const BusEntry &e) {
+void heaterOnFrame(const BusEntry &e, bool ours) {
   if (!e.len || e.bits == 0 || e.crc <= 0) return;  // markers, UART frames, broken frames
   if (e.bits == 8) {
     lastCmd = e.data[0];
     lastCmdMs = e.ms;
-    set(st.master, "panel");  // stage 1: the ESP never sends
+    set(st.master, ours ? "esp" : "panel");
+    uint8_t c = e.data[0];
+    if (c != 0xB6 && c != 0xBE && c != 0xBD && c != 0x70 && (c != lastAction || ours != lastActionOurs)) {
+      lastAction = c;
+      lastActionOurs = ours;
+      changed = true;
+    }
     return;
   }
   if (e.bits != 16 || e.len < 2) return;
@@ -122,14 +133,17 @@ void heaterLoop() {
 const HeaterState &heaterState() { return st; }
 
 bool heaterTakeChange() {
+  if (strcmp(publishedControl, controlStatus())) changed = true;
   if (!changed) return false;
   changed = false;
+  publishedControl = controlStatus();
   publishedTemp = st.caseTempC;
   return true;
 }
 
 String heaterJson() {
-  char status[8], run[8];
+  char status[8], run[8], last[8];
+  snprintf(last, sizeof(last), "%02X", lastAction);
   snprintf(status, sizeof(status), "%04X", st.status);
   snprintf(run, sizeof(run), "%04X", st.runInfo);
   String j = String("{\"state\":\"") + st.state + "\",\"phase\":\"" + st.phase + "\",\"mode\":\"" + st.mode +
@@ -137,6 +151,8 @@ String heaterJson() {
              ",\"case_temp\":" + (isnan(st.caseTempC) ? String("null") : String(st.caseTempC, 1)) +
              ",\"voltage\":" + (st.volts ? String(st.volts) : String("null")) + ",\"fault\":" + st.fault +
              ",\"status\":\"" + status + "\",\"run_info\":\"" + run + "\",\"master\":\"" + st.master +
-             "\",\"control\":false}";
+             "\",\"control\":" + (controlEnabled() ? "true" : "false") +
+             ",\"control_status\":\"" + controlStatus() + "\",\"last_cmd\":\"" + (lastAction ? last : "") +
+             "\",\"last_cmd_by\":\"" + (lastAction ? (lastActionOurs ? "esp" : "panel") : "") + "\"}";
   return j;
 }

@@ -238,7 +238,34 @@ String lastSnapshot;
 volatile uint8_t integ = INTEG_MAX;
 volatile bool filtLevel = true;  // idle = HIGH
 
+// ---- Transmitter (Phase 2) ----
+// The same 100 us timer plays one frame on GPIO4 (open-drain through JP1/D4):
+// segment 0 = LOW sync, then HIGH/LOW halves of each bit, then release (HIGH).
+bool txEnabled = false;
+volatile uint16_t txSeg[2 + 2 * 8];
+volatile uint8_t txN = 0, txI = 0;
+volatile uint16_t txLeft = 0;
+volatile bool txOn = false;
+
+void ARDUINO_ISR_ATTR txTick() {
+  if (txLeft == 0) {
+    if (txI >= txN) {
+      REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);  // release: idle HIGH
+      txOn = false;
+      return;
+    }
+    if (txI % 2 == 0)
+      REG_WRITE(GPIO_OUT_W1TC_REG, 1u << PIN_HTR_TX);  // pull LOW
+    else
+      REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);
+    txLeft = txSeg[txI];
+    txI = txI + 1;
+  }
+  txLeft = txLeft - 1;
+}
+
 void ARDUINO_ISR_ATTR onSample() {
+  if (txOn) txTick();
   bool hi = REG_READ(GPIO_IN_REG) & (1u << PIN_HTR_RX);
   uint32_t no = sampleNo + 1;
   sampleNo = no;
@@ -369,6 +396,49 @@ void pulsePoll() {
   }
 }
 
+}  // namespace
+
+bool busLineIdle(uint32_t us) {
+  return pulseMode && filtLevel && !txOn && micros() - pulseLastUs >= us;
+}
+
+void busTxEnable(bool on) {
+  if (on == txEnabled) return;
+  txOn = false;
+  REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);
+  if (on) {
+    pinMode(PIN_HTR_TX, OUTPUT_OPEN_DRAIN);
+    digitalWrite(PIN_HTR_TX, HIGH);
+  } else {
+    digitalWrite(PIN_HTR_TX, HIGH);
+    pinMode(PIN_HTR_TX, INPUT);  // high impedance, as in Phase 1
+  }
+  txEnabled = on;
+}
+
+bool busTxEnabled() { return txEnabled; }
+bool busTxBusy() { return txOn; }
+
+bool busSend(uint8_t cmd) {
+  if (!txEnabled || txOn || !pulseMode || !sampleTimer) return false;
+  constexpr uint16_t SYNC = 300, LONG = 80, SHORT = 40;  // in 100 us ticks
+  uint8_t n = 0;
+  txSeg[n++] = SYNC;
+  for (int b = 7; b >= 0; --b) {
+    bool one = cmd & (1 << b);
+    txSeg[n++] = one ? LONG : SHORT;  // HIGH half
+    txSeg[n++] = one ? SHORT : LONG;  // LOW half
+  }
+  // segments alternate LOW, HIGH, LOW...: sync is LOW, then HIGH/LOW per bit
+  txN = n;
+  txI = 0;
+  txLeft = 0;
+  txOn = true;  // the timer ISR takes over
+  return true;
+}
+
+namespace {
+
 void pulseStart() {
   pinMode(PIN_HTR_RX, INPUT);
   pqHead = 0;
@@ -438,7 +508,7 @@ void busPoll() {
       watchStartMs = millis();
       uint32_t broken = watchBroken;
       watchBroken = 0;
-      if (broken >= 3 && (!lastSnapMs || millis() - lastSnapMs > 600000)) {
+      if (broken >= 3 && !txEnabled && (!lastSnapMs || millis() - lastSnapMs > 600000)) {
         lastSnapMs = millis();
         lastSnapshot = busCaptureEdges(1500);  // pauses decoding for 1.5 s
         char note[96];
@@ -468,7 +538,7 @@ void busPoll() {
 }
 
 void busSetBaud(uint32_t baud) {
-  if (baud < 1200 || baud > 1000000) return;
+  if (baud < 1200 || baud > 1000000 || txEnabled) return;
   receiverStop();
   pulseMode = false;
   stats.baud = baud;
@@ -480,7 +550,7 @@ void busSetBaud(uint32_t baud) {
 }
 
 void busSetPulseMode(bool on) {
-  if (on == pulseMode) return;
+  if (on == pulseMode || txEnabled) return;
   receiverStop();
   pulseMode = on;
   receiverStart();
@@ -493,6 +563,7 @@ void busSetGapMs(uint32_t ms) {
 }
 
 void busDetectBaud(bool apply) {
+  if (txEnabled) return;
   Serial.println("Measuring the bus baud rate for 3 s...");
   size_t edges = 0;
   uint32_t measured = measureBaud(edges);
@@ -533,6 +604,7 @@ void busClearLog() {
 String busLastSnapshot() { return lastSnapshot.length() ? lastSnapshot : String("No noise snapshot yet.\n"); }
 
 String busCaptureEdges(uint32_t ms) {
+  if (txEnabled) return "Not available while the ESP controls the bus (it would stop the polling).\n";
   if (ms < 100) ms = 100;
   if (ms > 10000) ms = 10000;
   bool startHigh = digitalRead(PIN_HTR_RX);
