@@ -22,3 +22,6 @@ desktop.ini
 
 # Firmware secrets (Wi-Fi etc.)
 firmware/include/secrets.h
+
+# Private notes: real addresses of the device
+CLAUDE.local.md

@@ -17,3 +17,6 @@
 #define MQTT_PORT 1883
 #define MQTT_USER "mqtt-user"      // a Home Assistant user (Settings > People > Users)
 #define MQTT_PASS "mqtt-password"
+
+// Optional: default target of tools/ota_upload.py (otherwise diesel-heater.local)
+// #define OTA_HOST "192.168.1.14"

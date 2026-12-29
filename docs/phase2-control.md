@@ -34,7 +34,7 @@ To switch back: turn Control off, remove JP1, reconnect the panel.
 
 ## First run after the rewiring (heater in standby)
 
-Watch `http://192.168.50.14/frames?n=40` and the State / Control status sensors.
+Watch `http://diesel-heater.local/frames?n=40` and the State / Control status sensors.
 
 1. Control on: status goes `waiting` → `active` after 3 s of quiet bus.
    - The log shows the ESP's own `B6`, `BE` and `BD` with the heater's replies, and `master: esp`.

@@ -9,9 +9,9 @@ This heater uses a **pulse-length code, not UART**. What is known so far is in
 | Where | What | How long |
 |---|---|---|
 | ESP RAM | last ~1200 messages and markers | about 5 min of traffic (4 messages/s); lost on reboot |
-| `http://192.168.50.14/frames` | that log as text (`?n=50` for the last 50) | – |
-| `http://192.168.50.14/frames.csv` | the same as CSV, for the analysis script | – |
-| `http://192.168.50.14/edges?ms=3000` | raw pulse timing on the wire (histogram + sequence) | – |
+| `http://diesel-heater.local/frames` | that log as text (`?n=50` for the last 50) | – |
+| `http://diesel-heater.local/frames.csv` | the same as CSV, for the analysis script | – |
+| `http://diesel-heater.local/edges?ms=3000` | raw pulse timing on the wire (histogram + sequence) | – |
 | MQTT `diesel_heater_d264/bus` | every valid message and marker as JSON (broken ones as a 10 s summary) | permanent: Home Assistant writes `\\HOMEASSISTANT\share\diesel_heater\bus-YYYY-MM-DD.jsonl` |
 | USB console (115200) | every message as it arrives | only while a PC is attached |
 
@@ -38,13 +38,13 @@ Only when all five agree is the protocol "known". Until then the field map is a 
    **never above 5.5 V** (if higher: stop, the board is not designed for it).
 2. **JP1 open** (no jumper). The ESP cannot drive the bus at all.
 3. Connect BLACK first, then BLUE.
-4. Open `http://192.168.50.14/`: "Frames" must start counting within a few seconds and
+4. Open `http://diesel-heater.local/`: "Frames" must start counting within a few seconds and
    "valid" should rise with it (about 4 messages per second).
 
 ## Capture session (about 15 minutes)
 
 Add each marker **right after** doing the action. Use the marker box on
-`http://192.168.50.14/`, the Home Assistant marker buttons ("Heater log" tab), or `m <text>` on
+`http://diesel-heater.local/`, the Home Assistant marker buttons ("Heater log" tab), or `m <text>` on
 the USB console.
 
 The heater is normally run from the **Bluetooth phone app**, which talks to the controller
@@ -68,7 +68,7 @@ once each way shows whether the app adds its own messages to the bus.
 | 10 | Read the display again | `display ...` |
 
 The ESP's own log holds about 10 minutes. If the Home Assistant file log isn't running yet,
-save `http://192.168.50.14/frames.csv` after step 5 and again at the end (Ctrl+S in the browser).
+save `http://diesel-heater.local/frames.csv` after step 5 and again at the end (Ctrl+S in the browser).
 
 ## Analysis
 
