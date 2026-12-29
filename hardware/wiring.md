@@ -2,7 +2,7 @@
 
 Schematics (open in a browser):
 - [schematic.svg](schematic.svg): **variant A**, ESP powered from a mains USB-C charger (this document's main text).
-- [schematic-12v.svg](schematic-12v.svg): **variant B**, ESP powered from the heater's RED 12 V. See [Power variant B](#power-variant-b-from-the-heaters-12-v) below.
+- [schematic-12v.svg](schematic-12v.svg): **variant B, NOT USED**, ESP powered from the heater's RED, assuming 12 V. On this heater RED measures 5 V. See [Power variant B](#power-variant-b-from-the-heaters-12-v) below.
 
 The signal wiring (data line, level shifter, AHT10) is identical in both variants; only the power input differs.
 
@@ -26,9 +26,9 @@ The signal wiring (data line, level shifter, AHT10) is identical in both variant
 
 ## Heater harness (3-wire controller bus)
 
-| Wire | Function (expected; **measure first**) |
+| Wire | Function |
 |---|---|
-| RED | Supply to the controller, usually battery voltage (12–14 V). **Not used by the ESP board.** |
+| RED | Supply to the controller: **5 V measured** on this heater (2026-12-29), not the battery voltage (12–14 V) first expected. How much current it can supply is unknown. **Not used by the ESP board.** |
 | BLACK | GND |
 | BLUE | Single-wire, half-duplex serial data, idles ≈5 V |
 
@@ -94,7 +94,7 @@ U2 GPIO6 → U4 SCL, U2 GPIO7 → U4 SDA. The AHT10 module already has pull-ups,
 - **Level shifter on the data line:** the BLUE wire idles at ≈5 V, and ESP32-C3 GPIOs are **not** 5 V tolerant. The BSS138 channel is bidirectional and open-drain-friendly, so it passes both the heater's frames and (in Phase 2) ours. Its 10 kΩ pull-up in parallel with the heater's own pull-up is harmless. At ~25 kbaud the rise time (10 kΩ × cable capacitance ≈ 2 µs) is well under one bit (40 µs).
 - **D4 + JP1 (TX):** the bus is one wire shared by both directions, so TX must never drive it high. The diode makes GPIO4 "pull-down only" (open-drain style); the pull-ups make the high level. JP1 open = no electrical path from TX to the bus, which makes Phase 1 truly passive regardless of firmware bugs. Alternative: configure GPIO4 as open-drain in software and replace D4 with a wire (keep JP1).
 - **R1 100 Ω:** limits current if two drivers collide and damps ringing on the harness.
-- **Mains USB-C supply as U1:** the ESP is independent of the heater's 12 V, so no fuse, buck converter or surge protection is needed on the ESP side. The supply **must be isolated** (every proper CE-marked phone charger is), because its 5 V output side is tied to the heater's GND. Never use a non-isolated "capacitive dropper" supply or a bare mains module without isolation.
+- **Mains USB-C supply as U1:** the ESP is independent of the heater's supply, so no fuse, buck converter or surge protection is needed on the ESP side. The supply **must be isolated** (every proper CE-marked phone charger is), because its 5 V output side is tied to the heater's GND. Never use a non-isolated "capacitive dropper" supply or a bare mains module without isolation.
 - **5V pin as an output:** on the Super Mini this pin is tied to USB VBUS, so with USB-C plugged in it carries the supply's 5 V. That is exactly the level the U3 HV side needs. To flash or log from a PC, unplug the mains supply and plug the PC into the same USB-C port. Never connect two 5 V sources at once.
 - **ESP powered, heater off:** U3's 10 kΩ pull-up holds BLUE at 5 V even when the heater has no power. That's about 0.5 mA into the ECU's data pin, which is harmless, but don't leave the ESP connected to a heater that is disassembled or being serviced.
 - **Where to put the ESP:** keep it close to the heater harness and run the USB cable (up to 2–3 m) to the mains socket, not a long BLUE/BLACK pair. A short data line is more reliable.
@@ -103,7 +103,7 @@ U2 GPIO6 → U4 SCL, U2 GPIO7 → U4 SDA. The AHT10 module already has pull-ups,
 ## Measurement checklist (before connecting anything)
 
 1. Heater powered, original controller connected and on. BLACK = meter COM.
-2. RED → note the voltage for the docs (expected battery voltage). The ESP board doesn't use it.
+2. RED → 5 V measured on this heater (2026-12-29). The ESP board doesn't use it.
 3. BLUE at idle → expect ≈5 V (DC meter shows a little less during traffic). U3 HV must equal this idle level.
 4. If BLUE idles above 5.5 V, **stop**: this interface needs a different design.
 5. With USB-C plugged in, ESP `5V` pin → GND should read 4.7–5.1 V.
@@ -111,6 +111,8 @@ U2 GPIO6 → U4 SCL, U2 GPIO7 → U4 SDA. The AHT10 module already has pull-ups,
 7. 12 V or 24 V heater: nothing changes. The ESP side only sees GND and the 5 V data line.
 
 ## Power variant B (from the heater's 12 V)
+
+> **Not used (decided 2026-12-29).** RED on this heater measures 5 V, so the 12 V → 5 V converter below can't run from it. The ESP stays on mains USB-C (variant A). This section is kept for reference, for a heater whose RED carries 12–24 V.
 
 Use this when there is no mains socket (vehicle, camper). Schematic: [schematic-12v.svg](schematic-12v.svg).
 

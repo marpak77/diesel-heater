@@ -1,6 +1,6 @@
 # Shopping list (Allegro), 2026-12-05
 
-Parts for [wiring.md](wiring.md), variant B (12 V from the heater) plus the common signal parts. These are through-hole versions for perfboard. Prices are from the listing at the time of the search and will change.
+Parts for [wiring.md](wiring.md), variant B (12 V from the heater) plus the common signal parts. **Variant B is not used** (RED measures 5 V on this heater), so its power parts (U1, F1, D1, D2) are not needed. These are through-hole versions for perfboard. Prices are from the listing at the time of the search and will change.
 
 | # | For | Part | Offer | ~zł |
 |---|---|---|---|---|

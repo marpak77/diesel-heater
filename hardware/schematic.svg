@@ -162,7 +162,7 @@
 <text x="36" y="726" class="h">① Measure first (heater powered, controller on)</text>
 <text x="36" y="752" class="n">• BLACK = reference GND for every measurement.</text>
 <text x="36" y="772" class="n">• RED is not used by the ESP board (power comes from mains).</text>
-<text x="36" y="789" class="n">  Still note RED–BLACK voltage (expect 12–14 V) for the docs.</text>
+<text x="36" y="789" class="n">  RED–BLACK measures 5 V on this heater (2026-12-29).</text>
 <text x="36" y="806" class="n">  ESP GND ↔ heater BLACK is the ONLY link besides BLUE.</text>
 <text x="36" y="826" class="n">• BLUE–BLACK at idle: expect ≈5 V, flickering lower during</text>
 <text x="36" y="843" class="n">  traffic. U3 HV side must equal this idle level (+5V here).</text>

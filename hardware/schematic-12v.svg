@@ -18,7 +18,7 @@
 </defs>
 <rect width="1640" height="1010" fill="#fff"/>
 
-<text x="20" y="38" class="title">ESP Diesel Heater — wiring schematic v0.3-B (powered from heater 12 V)</text>
+<text x="20" y="38" class="title">ESP Diesel Heater — wiring schematic v0.3-B (heater 12 V) — NOT USED: RED is 5 V</text>
 <text x="20" y="60" class="small">ESP32-C3 Super Mini · AHT10 · 4-ch BSS138 level shifter · Vevor 3-wire controller bus.   Dot = connection. A hop (small arc) or a crossing without a dot = NOT connected. Every connection is drawn as a wire; GND = heater BLACK.</text>
 
 <!-- ===== Heater harness ===== -->
