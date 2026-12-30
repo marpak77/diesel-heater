@@ -57,10 +57,11 @@ Watch `http://diesel-heater.local/frames?n=40` and the State / Control status se
 | Level up / down | 3 → 4 → 3 (`2C43`, `2C42`) |
 | Power off | `2CC0` → `29C0` → `28C0` → `200D` in about 5 min; peak case temperature 186 °C |
 | Poll pause 20 s in standby | heater stayed in standby and answered normally afterwards |
-| Poll pause while running | **not tested yet**: it is unknown whether the heater stops by itself if the ESP dies |
+| Poll pause 20 s while running (level 3) | **the heater kept burning** and answered normally afterwards. Longer silences are not tested, so assume it does not stop by itself if the ESP dies |
 
 - On the built board JP1 is a permanent connection (D4 cathode straight to GPIO4). Only the Control setting keeps the ESP from transmitting, so turn Control off before reconnecting the panel.
 - Before the run the line was stuck LOW and picked up 50 Hz hum: the LV1 → GPIO3 wire was broken.
+- Firmware bug: if `poll pause` arrives while the ESP is sending a frame, the ESP takes its own echo for a foreign command (`panel`) and resumes after 3 s. Check that the status is `paused`; repeat the command if not.
 - About one broken 1-byte frame (`00`) appears per poll cycle, about 230 ms after the `B6` reply. It did not disturb the polling. Cause unknown.
 
 ## How the ESP polls (stage 2)
