@@ -119,7 +119,7 @@ The heater data has its own topic, published on every change plus once a minute.
 
 Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, `UP` or `DOWN`), `.../fan/set`, `.../control/set`.
 
-**Heartbeat (firmware 0.12):** HA publishes to `diesel_heater_d264/ha_heartbeat` every minute, not retained (`automation.diesel_heater_ha_heartbeat`). Without that automation the ESP stops every run after 15 min. `/json` shows the seconds since the last one as `ha_silent_s`.
+**Heartbeat (firmware 0.12):** HA publishes to `diesel_heater_d264/ha_heartbeat` every minute, not retained (`automation.diesel_heater_ha_heartbeat`). Without that automation the ESP stops every run after 15 min. `/json` shows the seconds since the last one as `ha_silent_s`. Home Assistant Core restart tested in standby on 2026-12-30: back in about 31 s, heartbeats 66 s apart across the restart, MQTT stayed connected, no new bus errors. Not tested: a restart while burning, and the 15 min stop itself.
 
 **Power is idempotent.** `B2` is a toggle, so the ESP sends it only when it changes the state: `ON` from standby, `OFF` from starting or running. `ON` during cool-down waits until standby. A repeated `ON` from an HA automation can never stop the heater.
 
