@@ -32,6 +32,7 @@ Preferences prefs;
 
 uint32_t lastFrameMs = 0;        // any decoded frame (ours or not)
 uint32_t modeSinceMs = 0, pauseUntilMs = 0;
+uint32_t pauseReqMs = 0;  // pause asked for; it starts between two poll cycles
 
 // Cycle runner
 enum class Step { Pause, Send, WaitTx, WaitEcho, WaitReply };
@@ -76,6 +77,7 @@ void setMode(Mode m, const char *why) {
   if (m == mode) return;
   mode = m;
   modeSinceMs = millis();
+  pauseReqMs = 0;
   busTxEnable(m == Mode::Active || m == Mode::Paused);
   step = Step::Pause;
   cycleN = cycleI = 0;
@@ -200,6 +202,11 @@ void runCycle() {
   uint32_t now = millis();
   switch (step) {
     case Step::Pause:
+      if (pauseReqMs) {  // not mid-frame: our own echo would look like a foreign command
+        pauseUntilMs = now + pauseReqMs;
+        setMode(Mode::Paused, "polling paused for a test");
+        break;
+      }
       if (now - cycleStartMs >= CYCLE_MS && now - lastMsgEndMs >= CYCLE_PAUSE_MS) startCycle();
       break;
     case Step::Send:
@@ -388,8 +395,7 @@ String controlFan(bool on) {
 String controlPause(uint32_t s) {
   if (mode != Mode::Active) return needActive();
   if (s < 1 || s > 300) return "ignored: pause 1..300 s";
-  pauseUntilMs = millis() + s * 1000;
-  setMode(Mode::Paused, "polling paused for a test");
+  pauseReqMs = s * 1000;
   return "polling paused for " + String(s) + " s";
 }
 

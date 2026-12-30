@@ -289,7 +289,7 @@ void ARDUINO_ISR_ATTR onSample() {
       pqDrops = pqDrops + 1;
       return;
     }
-    pq[h] = w;
+    pq[h] = w | (lvl ? 1u : 0u);  // widths are multiples of 100 us: bit 0 = level (1 = HIGH)
     pqHead = n;
   }
 }
@@ -337,9 +337,13 @@ void emitPulseMsg() {
   digitalWrite(PIN_LED, LOW);
 }
 
-// One clean level width (bounces already removed).
-void pulseWidth(uint32_t w) {
-  if (w >= SYNC_MIN_US && w <= SYNC_MAX_US) {
+// One clean level width (bounces already removed), with its level in bit 0.
+// Only a LOW can be a sync: a quiet gap of 15-100 ms between two messages (HIGH)
+// has the same length.
+void pulseWidth(uint32_t raw) {
+  const bool high = raw & 1u;
+  const uint32_t w = raw & ~1u;
+  if (!high && w >= SYNC_MIN_US && w <= SYNC_MAX_US) {
     emitPulseMsg();
     msg.active = true;
     msg.ok = true;
@@ -375,7 +379,7 @@ void pulseWidth(uint32_t w) {
 // previous level instead of splitting it.
 void pulseRaw(uint32_t w) {
   if (pdHave && w < GLITCH_US) {
-    pdPending += w;
+    pdPending += w & ~1u;  // keeps the level of the first part
     return;
   }
   if (pdHave) pulseWidth(pdPending);

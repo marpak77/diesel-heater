@@ -2,7 +2,7 @@
 
 Status, 2026-12-20:
 - **Stage 1 is built** (firmware 0.9, `src/heater.cpp`): the read-only sensors below, decoded from the panel's traffic.
-- **Stage 2 is built** (firmware 0.10, `src/control.cpp`, transmitter in `src/bus.cpp`).
+- **Stage 2 is built** (firmware 0.10, now 0.11, `src/control.cpp`, transmitter in `src/bus.cpp`).
   - **Tested** with the panel still connected and JP1 open: with Control on, the ESP saw the panel within 2 s, stayed silent (status `panel`) and ignored commands.
   - **Not tested yet:** transmitting, and the heater's response to the ESP. That needs the rewiring, then the first-run test below.
 
@@ -61,8 +61,8 @@ Watch `http://diesel-heater.local/frames?n=40` and the State / Control status se
 
 - On the built board JP1 is a permanent connection (D4 cathode straight to GPIO4). Only the Control setting keeps the ESP from transmitting, so turn Control off before reconnecting the panel.
 - Before the run the line was stuck LOW and picked up 50 Hz hum: the LV1 → GPIO3 wire was broken.
-- Firmware bug: if `poll pause` arrives while the ESP is sending a frame, the ESP takes its own echo for a foreign command (`panel`) and resumes after 3 s. Check that the status is `paused`; repeat the command if not.
-- About one broken 1-byte frame (`00`) appears per poll cycle, about 230 ms after the `B6` reply. It did not disturb the polling. Cause unknown.
+- Fixed in firmware 0.11: a `poll pause` that arrived while the ESP was sending made it take its own echo for a foreign command. The pause now starts between two poll cycles.
+- Fixed in firmware 0.11: one broken 1-byte frame (`00`) per poll cycle. The receiver took the ~23 ms quiet gap before `BE`/`BD` for a sync pulse. Checked in standby on the heater: 0 errors in 144 frames.
 
 ## How the ESP polls (stage 2)
 
