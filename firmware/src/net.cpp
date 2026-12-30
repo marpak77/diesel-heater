@@ -28,7 +28,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.11";
+constexpr const char *FW_VERSION = "0.12";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -44,6 +44,8 @@ String stateTopic;  // <nodeId>/state  sensor values, retained
 String availTopic;  // <nodeId>/status online/offline, retained
 String busTopic;    // <nodeId>/bus    every frame and marker (JSON), not retained
 String cmdTopic;    // <nodeId>/cmd    commands: "mark <text>", "baud <n>", "detect", "clear"
+String haBeatTopic; // <nodeId>/ha_heartbeat  from HA every minute, not retained (safety stop without it)
+uint32_t lastHaBeatMs = 0;
 String heaterTopic; // <nodeId>/heater decoded heater state (JSON), retained, on change + every 60 s
                     // <nodeId>/heater/{power,level,fan,control}/set: commands from HA
 
@@ -115,7 +117,7 @@ String stateJson() {
   return String("{\"temperature\":") + num(current.tempC, 2) + ",\"humidity\":" + num(current.rh, 1) +
          ",\"rssi\":" + WiFi.RSSI() + ",\"bus_frames\":" + b.frames + ",\"bus_crc_ok\":" + b.crcOk +
          ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + (b.pulseMode ? 0 : b.baud) + ",\"bus_mode\":\"" + (b.pulseMode ? "pulse" : "uart") + "\",\"bus_noise\":" + b.noisePerSec +
-         ",\"uptime_s\":" + millis() / 1000 + "}";
+         ",\"ha_silent_s\":" + netHaSilentMs() / 1000 + ",\"uptime_s\":" + millis() / 1000 + "}";
 }
 
 void runCommand(String cmd) {
@@ -293,6 +295,10 @@ void publishState() {
 }
 
 void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  if (haBeatTopic == topic) {  // our own clock counts, not the time in the payload
+    lastHaBeatMs = millis();
+    return;
+  }
   String cmd;
   for (unsigned int i = 0; i < len; ++i) cmd += (char)payload[i];
   if (cmdTopic == topic) {
@@ -361,6 +367,8 @@ void mqttConnect() {
                    "{{ value_json.control_status }}", true, &heaterTopic);
   publishDiscovery("heater_last_cmd", "Last command", nullptr, nullptr, nullptr,
                    "{{ value_json.last_cmd }}", true, &heaterTopic);
+  publishDiscovery("heater_stop_reason", "Safety stop", nullptr, nullptr, nullptr,
+                   "{{ value_json.stop_reason | default('none', true) }}", true, &heaterTopic);
   // Commands (stage 2). They do nothing unless Control is on and the ESP is the bus master.
   String st = "\"state_topic\":\"" + heaterTopic + "\",";
   publishEntity("switch", "heater_power", "Power",
@@ -387,6 +395,7 @@ void mqttConnect() {
                      "\"icon\":\"mdi:remote\",",
                 "config");
   mqtt.subscribe(cmdTopic.c_str());
+  mqtt.subscribe(haBeatTopic.c_str());
   mqtt.subscribe((heaterTopic + "/+/set").c_str());
   mqtt.publish(availTopic.c_str(), "online", true);
   publishState();
@@ -407,6 +416,7 @@ void netBegin() {
   busTopic = nodeId + "/bus";
   cmdTopic = nodeId + "/cmd";
   heaterTopic = nodeId + "/heater";
+  haBeatTopic = nodeId + "/ha_heartbeat";
   Serial.printf("Node id: %s (MQTT client id and topic prefix)\n", nodeId.c_str());
 
   if (!wifiConfigured()) {
@@ -559,7 +569,7 @@ void netPublishBusEntry(const BusEntry &e) {
   haveReply[lastCmd] = true;
 }
 
-bool netMqttConnected() { return mqtt.connected(); }
+uint32_t netHaSilentMs() { return millis() - lastHaBeatMs; }
 
 void netPrintStatus() {
   if (!wifiConfigured()) return;

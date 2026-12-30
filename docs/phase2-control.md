@@ -114,9 +114,12 @@ The heater data has its own topic, published on every change plus once a minute.
 | `switch.diesel_heater_fan_only` | switch | `B8`, only from standby |
 | `switch.diesel_heater_control` | switch, config | transmitting allowed; default off |
 | `sensor.diesel_heater_control_status` | text, diagnostic | `off`, `waiting`, `panel`, `active`, `paused`, `tx_fault` |
+| `sensor.diesel_heater_safety_stop` | text, diagnostic | `stop_reason` in the JSON: `none`, `ha_silent`, `room_hot`, `room_sensor`; kept until the next power on (firmware 0.12) |
 | `sensor.diesel_heater_last_command` | text, diagnostic | last command other than the polls (hex); `last_cmd_by` in the JSON says panel or esp |
 
 Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, `UP` or `DOWN`), `.../fan/set`, `.../control/set`.
+
+**Heartbeat (firmware 0.12):** HA publishes to `diesel_heater_d264/ha_heartbeat` every minute, not retained (`automation.diesel_heater_ha_heartbeat`). Without that automation the ESP stops every run after 15 min. `/json` shows the seconds since the last one as `ha_silent_s`.
 
 **Power is idempotent.** `B2` is a toggle, so the ESP sends it only when it changes the state: `ON` from standby, `OFF` from starting or running. `ON` during cool-down waits until standby. A repeated `ON` from an HA automation can never stop the heater.
 
@@ -124,8 +127,10 @@ Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, 
 
 | Situation | Behaviour |
 |---|---|
-| Wi-Fi or MQTT down | The ESP keeps polling (the poll loop is local and doesn't depend on the network). If the heater runs and HA stays unreachable for 15 min, the ESP stops it. |
-| Room too warm (AHT10 > 30 °C) or AHT10 failing | The ESP stops the heater. |
+| Wi-Fi or MQTT down | The ESP keeps polling (the poll loop is local and doesn't depend on the network). No heartbeat arrives either, so the next row applies. |
+| Home Assistant silent: no `ha_heartbeat` for 15 min (HA down, hung or restarting, MQTT or Wi-Fi down) | The ESP stops a starting or running heater and refuses `power on` until a heartbeat arrives. Counted from boot if none ever came. Fan-only and cool-down are left alone. |
+| Room too warm (AHT10 > 30 °C) or AHT10 failing for 2 min | The ESP stops the heater. |
+| Heater still running 60 s after a safety stop | The stop is sent again. |
 | ESP restart | It polls first and adopts the heater's current state; it never sends `B2` at boot. |
 | Heater fault (`3xxx`) | Reported; no automatic restart. |
 | Another master on the bus (commands it didn't send) | It stops transmitting and reports `master: panel`. |

@@ -10,13 +10,14 @@ void controlBegin();                          // load the Control setting
 // Classify a decoded frame: returns true if it is the echo of our own command.
 // A valid command we did not send means a panel is on the bus: we stop at once.
 bool controlOnFrame(const BusEntry &e);
-// roomC: AHT10 reading (NAN if failing); haUp: MQTT connected.
-void controlLoop(float roomC, bool haUp);
+// roomC: AHT10 reading (NAN if failing); haSilentMs: time since the last HA heartbeat.
+void controlLoop(float roomC, uint32_t haSilentMs);
 
 void controlEnable(bool on);
 bool controlEnabled();
 const char *controlStatus();                  // off, waiting, panel, active, paused, tx_fault
 bool controlActive();                         // we are the bus master right now
+const char *controlStopReason();              // last safety stop: "", ha_silent, room_hot, room_sensor
 
 // Commands (from HA or /cmd). They return a short result for the log.
 String controlPower(bool on);                 // idempotent: B2 only if the state must change

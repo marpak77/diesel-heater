@@ -152,7 +152,7 @@ String heaterJson() {
              ",\"voltage\":" + (st.volts ? String(st.volts) : String("null")) + ",\"fault\":" + st.fault +
              ",\"status\":\"" + status + "\",\"run_info\":\"" + run + "\",\"master\":\"" + st.master +
              "\",\"control\":" + (controlEnabled() ? "true" : "false") +
-             ",\"control_status\":\"" + controlStatus() + "\",\"last_cmd\":\"" + (lastAction ? last : "") +
+             ",\"control_status\":\"" + controlStatus() + "\",\"stop_reason\":\"" + controlStopReason() + "\",\"last_cmd\":\"" + (lastAction ? last : "") +
              "\",\"last_cmd_by\":\"" + (lastAction ? (lastActionOurs ? "esp" : "panel") : "") + "\"}";
   return j;
 }

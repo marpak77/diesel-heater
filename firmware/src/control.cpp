@@ -21,7 +21,8 @@ constexpr uint32_t STEP_WAIT_MS = 2500;      // after B3/B4
 constexpr uint8_t ACTION_TRIES = 3;
 
 // ---- Failsafes ----
-constexpr uint32_t HA_LOST_STOP_MS = 15 * 60 * 1000;
+constexpr uint32_t HA_SILENT_STOP_MS = 15 * 60 * 1000;  // no heartbeat from Home Assistant
+constexpr uint32_t FAILSAFE_RETRY_MS = 60000;            // still heating after a safety stop: again
 constexpr float ROOM_MAX_C = 30.0f;
 constexpr uint32_t ROOM_BAD_STOP_MS = 2 * 60 * 1000;
 
@@ -58,8 +59,9 @@ uint32_t lastActionMs = 0;
 uint8_t modeFixTries = 0;
 
 // Failsafe bookkeeping
-uint32_t haLostMs = 0, roomBadMs = 0;
-bool failsafeDone = false;
+uint32_t haSilentMs = 0, roomBadMs = 0;
+uint32_t failsafeMs = 0;       // last safety stop (0 = none in this run)
+const char *stopReason = "";   // kept until the next accepted power on
 
 const char *modeName(Mode m) {
   switch (m) {
@@ -260,26 +262,34 @@ void runCycle() {
   }
 }
 
-void failsafes(float roomC, bool haUp) {
-  const HeaterState &h = heaterState();
+// Safety stops. Only a starting or running heater is stopped: fan-only and the
+// cool-down are left alone. Repeated until the heater really stops.
+void failsafes(float roomC) {
   uint32_t now = millis();
-  haLostMs = haUp ? 0 : (haLostMs ? haLostMs : now);
   bool roomBad = isnan(roomC) || roomC > ROOM_MAX_C;
   roomBadMs = roomBad ? (roomBadMs ? roomBadMs : now) : 0;
-  if (!heating(h)) {
-    failsafeDone = false;
+  if (!heating(heaterState())) {
+    failsafeMs = 0;
     return;
   }
-  if (failsafeDone) return;
+  if (failsafeMs && now - failsafeMs < FAILSAFE_RETRY_MS) return;
   const char *why = nullptr;
-  if (haLostMs && now - haLostMs >= HA_LOST_STOP_MS) why = "failsafe: Home Assistant unreachable for 15 min, stopping";
-  else if (roomBadMs && !isnan(roomC)) why = "failsafe: room above 30 C, stopping";
-  else if (roomBadMs && now - roomBadMs >= ROOM_BAD_STOP_MS) why = "failsafe: room sensor failing for 2 min, stopping";
+  if (haSilentMs >= HA_SILENT_STOP_MS) {
+    why = "failsafe: Home Assistant silent for 15 min, stopping";
+    stopReason = "ha_silent";
+  } else if (roomBadMs && !isnan(roomC)) {
+    why = "failsafe: room above 30 C, stopping";
+    stopReason = "room_hot";
+  } else if (roomBadMs && now - roomBadMs >= ROOM_BAD_STOP_MS) {
+    why = "failsafe: room sensor failing for 2 min, stopping";
+    stopReason = "room_sensor";
+  }
   if (why) {
     busMark(why);
     power = Want::Off;
     wantLevel = 0;
-    failsafeDone = true;
+    actionTries = 0;  // tries used up by the start must not block the stop
+    failsafeMs = now ? now : 1;
   }
 }
 
@@ -318,8 +328,9 @@ bool controlOnFrame(const BusEntry &e) {
   return false;
 }
 
-void controlLoop(float roomC, bool haUp) {
+void controlLoop(float roomC, uint32_t haSilent) {
   uint32_t now = millis();
+  haSilentMs = haSilent;
   switch (mode) {
     case Mode::Off:
       return;
@@ -339,7 +350,7 @@ void controlLoop(float roomC, bool haUp) {
       if (now >= pauseUntilMs) setMode(Mode::Active, "pause over");
       return;
     case Mode::Active:
-      failsafes(roomC, haUp);
+      failsafes(roomC);
       runCycle();
       return;
   }
@@ -357,14 +368,19 @@ void controlEnable(bool on) {
 bool controlEnabled() { return enabled; }
 const char *controlStatus() { return modeName(mode); }
 bool controlActive() { return mode == Mode::Active; }
+const char *controlStopReason() { return stopReason; }
 
 String controlPower(bool on) {
   if (mode != Mode::Active) return needActive();
+  if (on && haSilentMs >= HA_SILENT_STOP_MS) return "ignored: no heartbeat from Home Assistant";
   power = on ? Want::On : Want::Off;
   if (on) fan = Want::None;
   actionTries = 0;
   lastAction = 0;
-  failsafeDone = false;
+  if (on) {
+    failsafeMs = 0;
+    stopReason = "";
+  }
   return on ? "power on requested" : "power off requested";
 }
 

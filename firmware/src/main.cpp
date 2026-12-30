@@ -1,4 +1,4 @@
-// ESP Diesel Heater firmware 0.11: heater state for HA, and (Phase 2) control of the heater.
+// ESP Diesel Heater firmware 0.12: heater state for HA, and (Phase 2) control of the heater.
 //
 // - Reads the AHT10 (temperature, humidity) every 30 s.
 // - Sniffs the heater's BLUE wire on GPIO3 (UART1 RX only, TX never configured):
@@ -159,7 +159,7 @@ void loop() {
   static uint32_t lastStatus = 0;
   busPoll();
   heaterLoop();
-  controlLoop(lastTemp, netMqttConnected());
+  controlLoop(lastTemp, netHaSilentMs());
   netLoop();
   consolePoll();
   if (millis() - lastStatus >= STATUS_PERIOD_MS) {
