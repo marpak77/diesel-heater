@@ -1,6 +1,7 @@
 # Wiring v0.3: ESP32-C3 ↔ Vevor diesel heater (mains USB-C power)
 
 Schematics (open in a browser):
+- [schematic-final.svg](schematic-final.svg): **final wiring (Phase 2)**: panel disconnected, JP1 fitted, USB-C power, with a check list and connection order.
 - [schematic.svg](schematic.svg): **variant A**, ESP powered from a mains USB-C charger (this document's main text).
 - [schematic-12v.svg](schematic-12v.svg): **variant B, NOT USED**, ESP powered from the heater's RED, assuming 12 V. On this heater RED measures 5 V. See [Power variant B](#power-variant-b-from-the-heaters-12-v) below.
 
