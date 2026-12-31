@@ -178,6 +178,8 @@ On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped 
 
 Control stayed `active`; the longest pause between polls was 4.2 s. With modem sleep off, even the scans hardly delay the interrupts, so modem sleep without a link was most likely what broke the frames in 0.13.
 
+First burn with 0.15 (2026-12-31, 19:35, thermostat): start in 2 min 10 s, level 6 down to 3, 0 broken frames of about 2300 in 10 min, Wi-Fi connected throughout.
+
 **Not tested yet:** a real mesh node or router restart, "connected" without traffic, the 15 min reboot, and any Wi-Fi loss while the heater burns.
 
 ## HA thermostat advice
