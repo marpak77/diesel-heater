@@ -169,7 +169,16 @@ On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped 
 
 **0.14 was faulty** (on the ESP 2026-12-31, 19:10 to 19:11, standby): it never sent a frame and pulled the bus LOW for 1.5 s at a time, about 7 times, until Control was switched off. On the ESP32-C3 the RMT idles LOW until its first transmission, whatever `init_level` says, because the driver latches the idle level only when a frame starts. **0.15** sends one dummy frame with the pin disconnected first, and lets go of the line at once if it goes LOW when the transmitter is connected.
 
-**0.15 is not tested on the device yet.**
+**0.15 results (2026-12-31, standby, simulated outages):**
+
+| Test | Reconnected after | Tries | Broken frames | Longest sample gap |
+|---|---|---|---|---|
+| `wifi test 60` | 91 s | 5 | 0 of about 300 | 150 us |
+| `wifi test 400` | 407 s, incl. one driver restart | 10 | 0 of about 1500 | 143 us |
+
+Control stayed `active`; the longest pause between polls was 4.2 s. With modem sleep off, even the scans hardly delay the interrupts, so modem sleep without a link was most likely what broke the frames in 0.13.
+
+**Not tested yet:** a real mesh node or router restart, "connected" without traffic, the 15 min reboot, and any Wi-Fi loss while the heater burns.
 
 ## HA thermostat advice
 

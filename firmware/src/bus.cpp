@@ -247,7 +247,7 @@ volatile bool filtLevel = true;  // idle = HIGH
 // The RMT peripheral plays one frame on GPIO4 (open-drain, D4): LOW sync, then the
 // HIGH/LOW halves of each bit. The whole frame fits in the RMT memory, so nothing the
 // CPU does can change its timing. (Before 0.14 the sample timer's ISR did this, and
-// Wi-Fi scans held it up for milliseconds: enough to bend one command into another.)
+// the radio held it up for milliseconds without a link: enough to bend one command into another.)
 constexpr uint32_t TX_HZ = 500000;       // 2 us ticks; one segment can last up to 65 ms
 constexpr size_t TX_SYMBOLS = 9;         // sync + 16 halves + a short HIGH, two per symbol
 bool txEnabled = false;
