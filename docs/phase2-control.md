@@ -85,8 +85,9 @@ Watch `http://diesel-heater.local/frames?n=40` and the State / Control status se
 - `fan on|off`
 - `poll pause <1-300>` (test)
 - `send <hex>` (one raw command, test)
+- `wifi test <10-1800>` (simulated Wi-Fi outage in s, standby only)
 
-Everything except `control` is refused unless the status is `active`.
+Everything except `control` and `wifi test` is refused unless the status is `active`.
 
 ## Home Assistant interface (MQTT discovery, device "Diesel Heater")
 
@@ -137,6 +138,27 @@ Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, 
 | Heater doesn't answer | `no_reply` after 10 s. |
 
 **To test before relying on it:** what the heater does when the polling stops (ESP dead, power cut). Many of these heaters stop after a communications timeout; others keep running. The firmware will have a `poll pause <s>` command to test this in a controlled way, first in standby, then while running.
+
+## Wi-Fi link (firmware 0.13)
+
+On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped out, until the ESP was power-cycled. It relied on the Arduino core's auto-reconnect, which does not retry after some disconnect reasons (e.g. a node steering the client away), and it had no check for a link that looks connected but passes no traffic. Which of the two happened is not known: the log was lost with the power cycle.
+
+`wifi_link.cpp` now runs in its own task, so scans and retries don't stall the heater polling. It counts from the last proof that the network answers: a live MQTT session, or the broker or the router (port 53) answering a TCP connection.
+
+| Time without an answer | Action |
+|---|---|
+| link reported lost | reconnect at once, then after 5, 10, 20, 40, 60, 60... s, without limit. Each try disconnects, scans all channels and joins the strongest node |
+| 2 min while "connected" | treated as lost (`NO_ANSWER`), reconnect as above |
+| 5 min, then every 5 min | Wi-Fi driver stopped and started |
+| 15 min | ESP reboot, only if the heater has been in `standby` for 60 s. If that didn't help, the next one is after 60 min |
+
+- Broker down but router answering is not a Wi-Fi fault: no reconnect, no reboot.
+- With the heater unpowered (`no_reply`) or Control off without a panel (`unknown`) there is no reboot; the other steps still run.
+- The 15 min Home Assistant stop is unchanged and runs independently.
+- `/state` and `/json`: `wifi_reconnects`, `wifi_last_disconnect` (cause of the last outage, kept over the reboot), `wifi_retry_reason`, `wifi_last_outage_s`, `wifi_driver_restarts`, `wifi_reboots`, `wifi_bssid`, `wifi_channel`, `reset_reason`, `uptime_s`. HA entities: Wi-Fi reconnects, last disconnect, last outage, node, reset reason, uptime.
+- `wifi test <10-1800>` in `/cmd` simulates an outage of that many seconds (standby only): the ESP looks for a network that doesn't exist.
+
+**Not tested yet** on the device.
 
 ## HA thermostat advice
 

@@ -1,10 +1,11 @@
-// ESP Diesel Heater firmware 0.12: heater state for HA, and (Phase 2) control of the heater.
+// ESP Diesel Heater firmware 0.13: heater state for HA, and (Phase 2) control of the heater.
 //
 // - Reads the AHT10 (temperature, humidity) every 30 s.
 // - Sniffs the heater's BLUE wire on GPIO3 (UART1 RX only, TX never configured):
 //   frames are split by idle gaps, CRC-checked, kept in a RAM log, sent to MQTT
 //   and printed here. The baud rate is checked and corrected by itself (bus.cpp).
 // - Wi-Fi, Home Assistant (MQTT discovery), web page and OTA updates: net.cpp.
+// - Wi-Fi reconnects, in a task of its own: wifi_link.cpp.
 // - heater.cpp decodes the bus into the heater state (MQTT <node>/heater, web /heater).
 // - control.cpp: the ESP as bus master, only when Control is on, the panel is gone
 //   and our frames read back (docs/phase2-control.md).

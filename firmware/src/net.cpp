@@ -2,6 +2,7 @@
 
 #include "control.h"
 #include "heater.h"
+#include "wifi_link.h"
 
 #include <ESPmDNS.h>
 #include <HTTPUpdateServer.h>
@@ -28,7 +29,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.12";
+constexpr const char *FW_VERSION = "0.13";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.
@@ -117,7 +118,7 @@ String stateJson() {
   return String("{\"temperature\":") + num(current.tempC, 2) + ",\"humidity\":" + num(current.rh, 1) +
          ",\"rssi\":" + WiFi.RSSI() + ",\"bus_frames\":" + b.frames + ",\"bus_crc_ok\":" + b.crcOk +
          ",\"bus_errors\":" + (b.crcBad + b.framingErrors) + ",\"bus_baud\":" + (b.pulseMode ? 0 : b.baud) + ",\"bus_mode\":\"" + (b.pulseMode ? "pulse" : "uart") + "\",\"bus_noise\":" + b.noisePerSec +
-         ",\"ha_silent_s\":" + netHaSilentMs() / 1000 + ",\"uptime_s\":" + millis() / 1000 + "}";
+         ",\"ha_silent_s\":" + netHaSilentMs() / 1000 + ",\"uptime_s\":" + millis() / 1000 + linkJson() + "}";
 }
 
 void runCommand(String cmd) {
@@ -145,6 +146,8 @@ void runCommand(String cmd) {
     busMark(("cmd: " + controlFan(cmd == "fan on")).c_str());
   } else if (cmd.startsWith("poll pause ")) {
     busMark(("cmd: " + controlPause(cmd.substring(11).toInt())).c_str());
+  } else if (cmd.startsWith("wifi test ")) {
+    busMark(("cmd: " + linkTest(cmd.substring(10).toInt())).c_str());
   } else if (cmd.startsWith("send ")) {
     long v = strtol(cmd.substring(5).c_str(), nullptr, 16);
     busMark(("cmd: " + (v > 0 && v < 256 ? controlSendRaw((uint8_t)v) : String("ignored: send <hex byte>"))).c_str());
@@ -177,7 +180,7 @@ void handleRoot() {
        ", line " + (b.lineHigh ? "HIGH" : "LOW") + "</td></tr>";
   s += "<tr><td>Frames</td><td>" + String(b.frames) + " (valid " + b.crcOk + ", broken " + b.crcBad +
        "), framing errors " + b.framingErrors + "</td></tr>";
-  s += "<tr><td>Wi-Fi</td><td>" + String(WiFi.RSSI()) + " dBm</td></tr>";
+  s += "<tr><td>Wi-Fi</td><td>" + String(WiFi.RSSI()) + " dBm, node " + WiFi.BSSIDstr() + "</td></tr>";
   s += "<tr><td>MQTT</td><td>" + String(mqtt.connected() ? "connected" : "not connected") + "</td></tr>";
   s += "<tr><td>Firmware</td><td>" + String(FW_VERSION) + ", node " + nodeId + "</td></tr></table>";
   s += "<h3>Marker</h3><form action=/mark><input name=note size=40 placeholder='e.g. heater ON, set 20 C'>"
@@ -347,6 +350,15 @@ void mqttConnect() {
                    "{{ value_json.bus_baud }}", true);
   publishDiscovery("bus_noise", "Bus noise", "1/s", nullptr, "measurement",
                    "{{ value_json.bus_noise | default(0) }}", true);
+  publishDiscovery("wifi_reconnects", "Wi-Fi reconnects", nullptr, nullptr, "total_increasing",
+                   "{{ value_json.wifi_reconnects }}", true);
+  publishDiscovery("wifi_last_disconnect", "Wi-Fi last disconnect", nullptr, nullptr, nullptr,
+                   "{{ value_json.wifi_last_disconnect }}", true);
+  publishDiscovery("wifi_last_outage", "Wi-Fi last outage", "s", "duration", nullptr,
+                   "{{ value_json.wifi_last_outage_s }}", true);
+  publishDiscovery("wifi_bssid", "Wi-Fi node", nullptr, nullptr, nullptr, "{{ value_json.wifi_bssid }}", true);
+  publishDiscovery("reset_reason", "Reset reason", nullptr, nullptr, nullptr, "{{ value_json.reset_reason }}", true);
+  publishDiscovery("uptime", "Uptime", "s", "duration", "measurement", "{{ value_json.uptime_s }}", true);
   // Heater, decoded from the bus (stage 1: listen only)
   String stateExtra = "\"options\":[\"standby\",\"starting\",\"running\",\"stopping\",\"fan_only\","
                       "\"fault\",\"no_reply\",\"unknown\"],\"json_attributes_topic\":\"" + heaterTopic + "\",";
@@ -423,31 +435,9 @@ void netBegin() {
     Serial.println("Wi-Fi: off (no WIFI_SSID in include/secrets.h)");
     return;
   }
-#ifdef WIFI_SSID
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.onEvent(
-      [](WiFiEvent_t, WiFiEventInfo_t info) {
-        Serial.printf("Wi-Fi: disconnect reason %d\n", info.wifi_sta_disconnected.reason);
-      },
-      ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-#ifdef STATIC_IP
-  {
-    IPAddress ip, gw, mask, dns;
-    ip.fromString(STATIC_IP);
-    gw.fromString(STATIC_GATEWAY);
-    mask.fromString(STATIC_MASK);
-    dns.fromString(STATIC_DNS);
-    WiFi.config(ip, gw, mask, dns);  // fixed address instead of DHCP
-  }
-#endif
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  // Super Mini boards have a poorly matched antenna: full TX power often fails to connect.
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  linkBegin(HOSTNAME);
   // Power save: the radio sleeps between router beacons and wakes for traffic.
   setPowerSave(true);
-  Serial.printf("Wi-Fi: connecting to \"%s\"...\n", WIFI_SSID);
-#endif
   mqttNet.setConnectionTimeout(1000);  // keep loop() stalls short if the broker is unreachable
   mqtt.setBufferSize(1024);            // discovery messages are ~600 bytes
   mqtt.setSocketTimeout(2);
@@ -457,30 +447,27 @@ void netBegin() {
 void netLoop() {
   if (!wifiConfigured()) return;
 
-  static wl_status_t last = WL_IDLE_STATUS;
-  wl_status_t st = WiFi.status();
-  if (st != last) {
-    last = st;
-    if (st == WL_CONNECTED) {
-      Serial.printf("Wi-Fi: connected, IP %s, RSSI %d dBm\n", WiFi.localIP().toString().c_str(),
-                    WiFi.RSSI());
-      if (!servicesStarted) startServices();
-      lastMqttTry = 0;  // try MQTT right away
-    } else if (st == WL_NO_SSID_AVAIL) {
-      Serial.println("Wi-Fi: SSID not found (the ESP32-C3 needs a 2.4 GHz network)");
-    } else if (st == WL_CONNECT_FAILED) {
-      Serial.println("Wi-Fi: connection failed (wrong password?)");
-    } else if (st == WL_DISCONNECTED || st == WL_CONNECTION_LOST) {
-      Serial.println("Wi-Fi: disconnected, retrying");
-    }
+  bool fresh = linkLoop();
+  if (!linkUp()) {
+    if (mqttNet.connected()) mqttNet.stop();  // writing to a dead socket would stall loop()
+    linkMqttAlive(false);
+    return;
   }
-  if (st != WL_CONNECTED) return;
+  if (fresh) {
+    Serial.printf("Wi-Fi: connected, IP %s, RSSI %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    if (!servicesStarted) startServices();
+    lastMqttTry = 0;  // try MQTT right away
+  }
 
   web.handleClient();
   if (!sleeping && millis() - lastWebMs > AWAKE_AFTER_WEB_MS) setPowerSave(true);
 
   if (!mqttConfigured()) return;
-  if (!mqtt.connected()) {
+  bool mqttUp = mqtt.connected();
+  linkMqttAlive(mqttUp);
+  if (!mqttUp) {
+    // The link task has just reached the broker, so connecting does not stall loop().
+    if (!linkBrokerAnswers()) return;
     if (lastMqttTry == 0 || millis() - lastMqttTry >= MQTT_RETRY_MS) mqttConnect();
     return;
   }
@@ -525,7 +512,7 @@ void publishBusJson(const BusEntry &e) {
 bool isRoutinePoll(uint8_t cmd) { return cmd == 0xB6 || cmd == 0xBE || cmd == 0xBD || cmd == 0x70; }
 
 void netPublishBusEntry(const BusEntry &e) {
-  if (!mqtt.connected()) return;
+  if (!linkUp() || !mqtt.connected()) return;
   if (e.len && e.crc <= 0 && !publishAllFrames) {
     skippedFrames++;
     skippedBytes += e.len;
@@ -573,7 +560,7 @@ uint32_t netHaSilentMs() { return millis() - lastHaBeatMs; }
 
 void netPrintStatus() {
   if (!wifiConfigured()) return;
-  if (WiFi.status() == WL_CONNECTED)
+  if (linkUp())
     Serial.printf("Wi-Fi: %s, RSSI %d dBm | MQTT: %s\n", WiFi.localIP().toString().c_str(),
                   WiFi.RSSI(),
                   !mqttConfigured() ? "off" : mqtt.connected() ? "connected" : "not connected");
