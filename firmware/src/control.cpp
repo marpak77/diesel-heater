@@ -232,6 +232,8 @@ void runCycle() {
       if (busSend(sending)) {
         step = Step::WaitTx;
         stepMs = now;
+      } else if (now - stepMs > 1500) {
+        setMode(Mode::TxFault, "transmitter refuses");
       }
       break;
     case Step::WaitTx:

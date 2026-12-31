@@ -29,7 +29,7 @@
 namespace {
 
 constexpr const char *HOSTNAME = "diesel-heater";
-constexpr const char *FW_VERSION = "0.14";
+constexpr const char *FW_VERSION = "0.15";
 constexpr const char *TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";  // Poland
 // Home Assistant update interval (power save). The sensor itself is read every 30 s
 // in main.cpp, so each update carries a reading at most 30 s old.

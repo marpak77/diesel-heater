@@ -139,7 +139,7 @@ Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, 
 
 **To test before relying on it:** what the heater does when the polling stops (ESP dead, power cut). Many of these heaters stop after a communications timeout; others keep running. The firmware will have a `poll pause <s>` command to test this in a controlled way, first in standby, then while running.
 
-## Wi-Fi link (firmware 0.13, 0.14)
+## Wi-Fi link (firmware 0.13 to 0.15)
 
 On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped out, until the ESP was power-cycled. It relied on the Arduino core's auto-reconnect, which does not retry after some disconnect reasons (e.g. a node steering the client away), and it had no check for a link that looks connected but passes no traffic. Which of the two happened is not known: the log was lost with the power cycle.
 
@@ -167,7 +167,9 @@ On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped 
 - Modem sleep is off while there is no link.
 - `sample_gap_max_us` in `/json` and in the "wifi: back" log line shows how long interrupts were held up.
 
-**0.14 is not tested on the device yet.**
+**0.14 was faulty** (on the ESP 2026-12-31, 19:10 to 19:11, standby): it never sent a frame and pulled the bus LOW for 1.5 s at a time, about 7 times, until Control was switched off. On the ESP32-C3 the RMT idles LOW until its first transmission, whatever `init_level` says, because the driver latches the idle level only when a frame starts. **0.15** sends one dummy frame with the pin disconnected first, and lets go of the line at once if it goes LOW when the transmitter is connected.
+
+**0.15 is not tested on the device yet.**
 
 ## HA thermostat advice
 

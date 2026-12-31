@@ -1,4 +1,4 @@
-// ESP Diesel Heater firmware 0.14: heater state for HA, and (Phase 2) control of the heater.
+// ESP Diesel Heater firmware 0.15: heater state for HA, and (Phase 2) control of the heater.
 //
 // - Reads the AHT10 (temperature, humidity) every 30 s.
 // - Sniffs the heater's BLUE wire on GPIO3 (UART1 RX only, TX never configured):

@@ -5,8 +5,10 @@
 
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_tx.h"
+#include "esp_rom_gpio.h"
 #include "pins.h"
 #include "soc/gpio_reg.h"
+#include "soc/gpio_sig_map.h"
 
 namespace {
 
@@ -259,16 +261,20 @@ bool ARDUINO_ISR_ATTR onTxDone(rmt_channel_handle_t, const rmt_tx_done_event_dat
   return false;
 }
 
-void txStop() {
-  if (txChan) {
-    rmt_disable(txChan);
-    rmt_del_channel(txChan);
-    txChan = nullptr;
-  }
-  txOn = false;
+const uint32_t TX_ROUTE_REG = GPIO_FUNC0_OUT_SEL_CFG_REG + 4 * PIN_HTR_TX;  // which signal drives the pin
+uint32_t txRoute = 0;  // its value with the RMT channel connected
+
+void txRelease() {
+  REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);
+  esp_rom_gpio_connect_out_signal(PIN_HTR_TX, SIG_GPIO_OUT_IDX, false, false);  // RMT off the pin
+  pinMode(PIN_HTR_TX, INPUT);  // high impedance, as in Phase 1
 }
 
-bool txStart() {
+// Once, before the first use. The RMT idles LOW until its first transmission: the driver
+// only latches the HIGH idle level when a frame starts. So a dummy frame (all HIGH) goes
+// out with the pin disconnected. (0.14 skipped this and held the heater's line LOW.)
+bool txCreate() {
+  if (txChan) return true;
   rmt_copy_encoder_config_t enc = {};
   if (!txCopy && rmt_new_copy_encoder(&enc, &txCopy) != ESP_OK) return false;
   rmt_tx_channel_config_t cfg = {};
@@ -278,18 +284,29 @@ bool txStart() {
   cfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
   cfg.trans_queue_depth = 1;
   cfg.flags.io_od_mode = 1;
-  cfg.flags.init_level = 1;  // released
-  if (rmt_new_tx_channel(&cfg, &txChan) != ESP_OK) {
-    txChan = nullptr;
-    return false;
-  }
+  cfg.flags.init_level = 1;
+  rmt_channel_handle_t ch = nullptr;
+  esp_err_t err = rmt_new_tx_channel(&cfg, &ch);
+  txRoute = REG_READ(TX_ROUTE_REG);
+  txRelease();  // at once: the pin was LOW for some microseconds
+  if (err != ESP_OK) return false;
   rmt_tx_event_callbacks_t cb = {};
   cb.on_trans_done = onTxDone;
-  if (rmt_tx_register_event_callbacks(txChan, &cb, nullptr) != ESP_OK || rmt_enable(txChan) != ESP_OK) {
-    rmt_del_channel(txChan);
-    txChan = nullptr;
+  rmt_symbol_word_t high = {};
+  high.level0 = high.level1 = 1;
+  high.duration0 = high.duration1 = 50;
+  rmt_transmit_config_t tx = {};
+  tx.flags.eot_level = 1;
+  if (rmt_tx_register_event_callbacks(ch, &cb, nullptr) != ESP_OK || rmt_enable(ch) != ESP_OK) {
+    rmt_del_channel(ch);
     return false;
   }
+  if (rmt_transmit(ch, txCopy, &high, sizeof(high), &tx) != ESP_OK || rmt_tx_wait_all_done(ch, 100) != ESP_OK) {
+    rmt_disable(ch);
+    rmt_del_channel(ch);
+    return false;
+  }
+  txChan = ch;
   return true;
 }
 
@@ -442,14 +459,22 @@ bool busLineIdle(uint32_t us) {
 void busTxEnable(bool on) {
   if (on == txEnabled) return;
   if (on) {
-    if (!txStart()) {
-      pinMode(PIN_HTR_TX, INPUT);
+    if (!txCreate()) {
       busMark("bus: transmitter could not start");
       return;  // stays disabled: busSend() refuses
     }
+    bool wasHigh = digitalRead(PIN_HTR_RX);
+    REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);
+    pinMode(PIN_HTR_TX, OUTPUT_OPEN_DRAIN);
+    REG_WRITE(TX_ROUTE_REG, txRoute);
+    delayMicroseconds(500);
+    if (wasHigh && !digitalRead(PIN_HTR_RX)) {
+      txRelease();
+      busMark("bus: our transmitter pulls the line LOW, released");
+      return;
+    }
   } else {
-    txStop();
-    pinMode(PIN_HTR_TX, INPUT);  // high impedance, as in Phase 1
+    txRelease();  // a frame still running in the RMT no longer reaches the pin
   }
   txEnabled = on;
 }
