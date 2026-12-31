@@ -56,6 +56,7 @@ BusStats busStats();
 void busTxEnable(bool on);
 bool busTxEnabled();
 bool busTxBusy();
+uint32_t busSampleGapMaxUs(bool reset);  // longest gap between two line samples since the last reset
 bool busSend(uint8_t cmd);           // false if disabled or still sending
 bool busLineIdle(uint32_t us);       // line HIGH and no edge for this long
 

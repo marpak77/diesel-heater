@@ -139,7 +139,7 @@ Command topics: `diesel_heater_d264/heater/power/set`, `.../level/set` (number, 
 
 **To test before relying on it:** what the heater does when the polling stops (ESP dead, power cut). Many of these heaters stop after a communications timeout; others keep running. The firmware will have a `poll pause <s>` command to test this in a controlled way, first in standby, then while running.
 
-## Wi-Fi link (firmware 0.13)
+## Wi-Fi link (firmware 0.13, 0.14)
 
 On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped out, until the ESP was power-cycled. It relied on the Arduino core's auto-reconnect, which does not retry after some disconnect reasons (e.g. a node steering the client away), and it had no check for a link that looks connected but passes no traffic. Which of the two happened is not known: the log was lost with the power cycle.
 
@@ -158,7 +158,16 @@ On 2026-12-31 firmware 0.12 stayed offline for 20 min after a mesh node dropped 
 - `/state` and `/json`: `wifi_reconnects`, `wifi_last_disconnect` (cause of the last outage, kept over the reboot), `wifi_retry_reason`, `wifi_last_outage_s`, `wifi_driver_restarts`, `wifi_reboots`, `wifi_bssid`, `wifi_channel`, `reset_reason`, `uptime_s`. HA entities: Wi-Fi reconnects, last disconnect, last outage, node, reset reason, uptime.
 - `wifi test <10-1800>` in `/cmd` simulates an outage of that many seconds (standby only): the ESP looks for a network that doesn't exist.
 
-**Not tested yet** on the device.
+**First test (0.13, standby, 2026-12-31):** `wifi test 60` reconnected by itself after 90 s and 5 tries. But while the link was down 19 of 86 bus frames broke, and control went to `tx_fault` twice for 30 s at a time; after the reconnect there were no new errors. Without a link the radio (scans, probably also modem sleep) holds up the CPU's interrupts, and until 0.13 the 100 us timer interrupt made the pulses the ESP sends. A stretched pulse can turn one command into another (`B6` and `B2` differ in one bit), so this was a safety problem in every Wi-Fi outage, probably also with older versions.
+
+**0.14 changes:**
+- The RMT peripheral sends the frames: the whole frame is in hardware, so interrupts can't bend it.
+- The receiver measures pulse widths by the clock instead of counting samples.
+- No new poll cycle starts while the radio scans and joins (about 3 s per try, 8 s at most; the heater kept burning through 20 s).
+- Modem sleep is off while there is no link.
+- `sample_gap_max_us` in `/json` and in the "wifi: back" log line shows how long interrupts were held up.
+
+**0.14 is not tested on the device yet.**
 
 ## HA thermostat advice
 

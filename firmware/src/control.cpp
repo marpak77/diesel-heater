@@ -19,6 +19,7 @@ constexpr uint32_t TX_FAULT_RETRY_MS = 30000;
 constexpr uint32_t ACTION_WAIT_MS = 6000;    // after B2/B8/93: wait for the status to change
 constexpr uint32_t STEP_WAIT_MS = 2500;      // after B3/B4
 constexpr uint8_t ACTION_TRIES = 3;
+constexpr uint32_t HOLD_MAX_MS = 8000;       // Wi-Fi scan: no polls this long at most (20 s is known to be safe)
 
 // ---- Failsafes ----
 constexpr uint32_t HA_SILENT_STOP_MS = 15 * 60 * 1000;  // no heartbeat from Home Assistant
@@ -33,6 +34,8 @@ Preferences prefs;
 
 uint32_t lastFrameMs = 0;        // any decoded frame (ours or not)
 uint32_t modeSinceMs = 0, pauseUntilMs = 0;
+volatile bool holdReq = false;    // set by the Wi-Fi link task while it scans and joins
+uint32_t holdSinceMs = 0;         // 0 = no hold
 uint32_t pauseReqMs = 0;  // pause asked for; it starts between two poll cycles
 
 // Cycle runner
@@ -209,6 +212,9 @@ void runCycle() {
         setMode(Mode::Paused, "polling paused for a test");
         break;
       }
+      if (!holdReq) holdSinceMs = 0;
+      else if (!holdSinceMs) holdSinceMs = now | 1;
+      if (holdSinceMs && now - holdSinceMs < HOLD_MAX_MS) break;
       if (now - cycleStartMs >= CYCLE_MS && now - lastMsgEndMs >= CYCLE_PAUSE_MS) startCycle();
       break;
     case Step::Send:
@@ -232,6 +238,9 @@ void runCycle() {
       if (!busTxBusy()) {
         step = Step::WaitEcho;
         stepMs = now;
+      } else if (now - stepMs > 500) {  // a frame takes 126 ms
+        setMode(Mode::TxFault, "transmitter stuck");
+        return;
       }
       break;
     case Step::WaitEcho:
@@ -355,6 +364,9 @@ void controlLoop(float roomC, uint32_t haSilent) {
       return;
   }
 }
+
+void controlHold(bool on) { holdReq = on; }
+bool controlHeld() { return mode != Mode::Active || (holdSinceMs && step == Step::Pause); }
 
 void controlEnable(bool on) {
   if (on == enabled) return;

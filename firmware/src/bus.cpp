@@ -3,6 +3,8 @@
 #include <sys/time.h>
 #include <time.h>
 
+#include "driver/rmt_encoder.h"
+#include "driver/rmt_tx.h"
 #include "pins.h"
 #include "soc/gpio_reg.h"
 
@@ -228,7 +230,8 @@ bool pulseMode = true;
 constexpr uint32_t SAMPLE_US = 100;
 constexpr uint8_t INTEG_MAX = 8;
 hw_timer_t *sampleTimer = nullptr;
-volatile uint32_t sampleNo = 0, lastChangeSample = 0, noiseSamples = 0, filtEdges = 0;
+volatile uint32_t lastSampleUs = 0, lastChangeUs = 0, noiseSamples = 0, filtEdges = 0;
+volatile uint32_t isrGapMaxUs = 0;  // longest time between two samples: the radio can hold up interrupts
 
 // Noise and broken-frame watch: every 10 s, work out the noise rate and, if
 // frames broke, take one raw pulse snapshot (at most every 10 min) for /edges?last=1.
@@ -239,36 +242,62 @@ volatile uint8_t integ = INTEG_MAX;
 volatile bool filtLevel = true;  // idle = HIGH
 
 // ---- Transmitter (Phase 2) ----
-// The same 100 us timer plays one frame on GPIO4 (open-drain through JP1/D4):
-// segment 0 = LOW sync, then HIGH/LOW halves of each bit, then release (HIGH).
+// The RMT peripheral plays one frame on GPIO4 (open-drain, D4): LOW sync, then the
+// HIGH/LOW halves of each bit. The whole frame fits in the RMT memory, so nothing the
+// CPU does can change its timing. (Before 0.14 the sample timer's ISR did this, and
+// Wi-Fi scans held it up for milliseconds: enough to bend one command into another.)
+constexpr uint32_t TX_HZ = 500000;       // 2 us ticks; one segment can last up to 65 ms
+constexpr size_t TX_SYMBOLS = 9;         // sync + 16 halves + a short HIGH, two per symbol
 bool txEnabled = false;
-volatile uint16_t txSeg[2 + 2 * 8];
-volatile uint8_t txN = 0, txI = 0;
-volatile uint16_t txLeft = 0;
+rmt_channel_handle_t txChan = nullptr;
+rmt_encoder_handle_t txCopy = nullptr;
+rmt_symbol_word_t txFrame[TX_SYMBOLS];   // must stay untouched while sending
 volatile bool txOn = false;
 
-void ARDUINO_ISR_ATTR txTick() {
-  if (txLeft == 0) {
-    if (txI >= txN) {
-      REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);  // release: idle HIGH
-      txOn = false;
-      return;
-    }
-    if (txI % 2 == 0)
-      REG_WRITE(GPIO_OUT_W1TC_REG, 1u << PIN_HTR_TX);  // pull LOW
-    else
-      REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);
-    txLeft = txSeg[txI];
-    txI = txI + 1;
+bool ARDUINO_ISR_ATTR onTxDone(rmt_channel_handle_t, const rmt_tx_done_event_data_t *, void *) {
+  txOn = false;
+  return false;
+}
+
+void txStop() {
+  if (txChan) {
+    rmt_disable(txChan);
+    rmt_del_channel(txChan);
+    txChan = nullptr;
   }
-  txLeft = txLeft - 1;
+  txOn = false;
+}
+
+bool txStart() {
+  rmt_copy_encoder_config_t enc = {};
+  if (!txCopy && rmt_new_copy_encoder(&enc, &txCopy) != ESP_OK) return false;
+  rmt_tx_channel_config_t cfg = {};
+  cfg.gpio_num = (gpio_num_t)PIN_HTR_TX;
+  cfg.clk_src = RMT_CLK_SRC_DEFAULT;
+  cfg.resolution_hz = TX_HZ;
+  cfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
+  cfg.trans_queue_depth = 1;
+  cfg.flags.io_od_mode = 1;
+  cfg.flags.init_level = 1;  // released
+  if (rmt_new_tx_channel(&cfg, &txChan) != ESP_OK) {
+    txChan = nullptr;
+    return false;
+  }
+  rmt_tx_event_callbacks_t cb = {};
+  cb.on_trans_done = onTxDone;
+  if (rmt_tx_register_event_callbacks(txChan, &cb, nullptr) != ESP_OK || rmt_enable(txChan) != ESP_OK) {
+    rmt_del_channel(txChan);
+    txChan = nullptr;
+    return false;
+  }
+  return true;
 }
 
 void ARDUINO_ISR_ATTR onSample() {
-  if (txOn) txTick();
   bool hi = REG_READ(GPIO_IN_REG) & (1u << PIN_HTR_RX);
-  uint32_t no = sampleNo + 1;
-  sampleNo = no;
+  uint32_t now = micros();
+  if (now - lastSampleUs > isrGapMaxUs) isrGapMaxUs = now - lastSampleUs;
+  lastSampleUs = now;
   if (hi != filtLevel) noiseSamples = noiseSamples + 1;  // includes real edges (8 per edge)
   uint8_t c = integ;
   if (hi) {
@@ -281,9 +310,11 @@ void ARDUINO_ISR_ATTR onSample() {
   if ((c == INTEG_MAX && !lvl) || (c == 0 && lvl)) {
     filtLevel = !lvl;
     filtEdges = filtEdges + 1;
-    uint32_t w = (no - lastChangeSample) * SAMPLE_US;
-    lastChangeSample = no;
-    pulseLastUs = micros();
+    // By the clock, not by counting samples: late or missing samples in the middle of
+    // a pulse must not shorten it.
+    uint32_t w = (now - lastChangeUs + SAMPLE_US / 2) / SAMPLE_US * SAMPLE_US;
+    lastChangeUs = now;
+    pulseLastUs = now;
     size_t h = pqHead, n = (h + 1) % PQ_SIZE;
     if (n == pqTail) {
       pqDrops = pqDrops + 1;
@@ -393,7 +424,8 @@ void pulsePoll() {
     pqTail = (pqTail + 1) % PQ_SIZE;
   }
   // Quiet line (sync or idle): the pending width is complete, decode it now.
-  if (pdHave && micros() - pulseLastUs > PULSE_IDLE_US) {
+  uint32_t last = pulseLastUs;
+  if (pdHave && micros() - last > PULSE_IDLE_US) {
     pdHave = false;
     pulseWidth(pdPending);
     if (msg.active && msg.bits) emitPulseMsg();
@@ -403,18 +435,20 @@ void pulsePoll() {
 }  // namespace
 
 bool busLineIdle(uint32_t us) {
-  return pulseMode && filtLevel && !txOn && micros() - pulseLastUs >= us;
+  uint32_t last = pulseLastUs;  // before micros(): an edge in between must not look like a long idle
+  return pulseMode && filtLevel && !txOn && micros() - last >= us;
 }
 
 void busTxEnable(bool on) {
   if (on == txEnabled) return;
-  txOn = false;
-  REG_WRITE(GPIO_OUT_W1TS_REG, 1u << PIN_HTR_TX);
   if (on) {
-    pinMode(PIN_HTR_TX, OUTPUT_OPEN_DRAIN);
-    digitalWrite(PIN_HTR_TX, HIGH);
+    if (!txStart()) {
+      pinMode(PIN_HTR_TX, INPUT);
+      busMark("bus: transmitter could not start");
+      return;  // stays disabled: busSend() refuses
+    }
   } else {
-    digitalWrite(PIN_HTR_TX, HIGH);
+    txStop();
     pinMode(PIN_HTR_TX, INPUT);  // high impedance, as in Phase 1
   }
   txEnabled = on;
@@ -424,21 +458,36 @@ bool busTxEnabled() { return txEnabled; }
 bool busTxBusy() { return txOn; }
 
 bool busSend(uint8_t cmd) {
-  if (!txEnabled || txOn || !pulseMode || !sampleTimer) return false;
-  constexpr uint16_t SYNC = 300, LONG = 80, SHORT = 40;  // in 100 us ticks
+  if (!txEnabled || !txChan || txOn || !pulseMode || !sampleTimer) return false;
+  constexpr uint32_t MS = TX_HZ / 1000;
+  constexpr uint16_t SYNC = 30 * MS, LONG = 8 * MS, SHORT = 4 * MS, END = MS / 10;
+  uint16_t seg[2 * TX_SYMBOLS];  // LOW, HIGH, LOW, HIGH...
   uint8_t n = 0;
-  txSeg[n++] = SYNC;
+  seg[n++] = SYNC;
   for (int b = 7; b >= 0; --b) {
     bool one = cmd & (1 << b);
-    txSeg[n++] = one ? LONG : SHORT;  // HIGH half
-    txSeg[n++] = one ? SHORT : LONG;  // LOW half
+    seg[n++] = one ? LONG : SHORT;  // HIGH half
+    seg[n++] = one ? SHORT : LONG;  // LOW half
   }
-  // segments alternate LOW, HIGH, LOW...: sync is LOW, then HIGH/LOW per bit
-  txN = n;
-  txI = 0;
-  txLeft = 0;
-  txOn = true;  // the timer ISR takes over
-  return true;
+  seg[n++] = END;  // HIGH; the line stays released afterwards
+  for (size_t i = 0; i < TX_SYMBOLS; ++i) {
+    txFrame[i].level0 = 0;
+    txFrame[i].duration0 = seg[2 * i];
+    txFrame[i].level1 = 1;
+    txFrame[i].duration1 = seg[2 * i + 1];
+  }
+  rmt_transmit_config_t tx = {};
+  tx.flags.eot_level = 1;
+  tx.flags.queue_nonblocking = 1;
+  txOn = true;
+  if (rmt_transmit(txChan, txCopy, txFrame, sizeof(txFrame), &tx) != ESP_OK) txOn = false;
+  return txOn;
+}
+
+uint32_t busSampleGapMaxUs(bool reset) {
+  uint32_t v = isrGapMaxUs;
+  if (reset) isrGapMaxUs = 0;
+  return v;
 }
 
 namespace {
@@ -452,7 +501,8 @@ void pulseStart() {
   pulseLastUs = micros();
   integ = digitalRead(PIN_HTR_RX) ? INTEG_MAX : 0;
   filtLevel = integ != 0;
-  lastChangeSample = sampleNo;
+  lastSampleUs = micros();
+  lastChangeUs = micros();
   if (!sampleTimer) {
     sampleTimer = timerBegin(1000000);  // 1 MHz tick
     timerAttachInterrupt(sampleTimer, onSample);

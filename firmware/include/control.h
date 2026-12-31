@@ -16,6 +16,10 @@ void controlLoop(float roomC, uint32_t haSilentMs);
 void controlEnable(bool on);
 bool controlEnabled();
 const char *controlStatus();                  // off, waiting, panel, active, paused, tx_fault
+// The radio disturbs the bus timing while it scans: no new poll cycle until released
+// (8 s at most). Safe to call from another task.
+void controlHold(bool on);
+bool controlHeld();                           // no cycle is running now
 bool controlActive();                         // we are the bus master right now
 const char *controlStopReason();              // last safety stop: "", ha_silent, room_hot, room_sensor
 

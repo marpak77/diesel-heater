@@ -6,6 +6,7 @@
 #include <lwip/sockets.h>
 
 #include "bus.h"
+#include "control.h"
 #include "heater.h"
 
 #if __has_include("secrets.h")
@@ -26,7 +27,7 @@ constexpr uint32_t REBOOT_MS = 15 * 60 * 1000;         // only in standby
 constexpr uint32_t REBOOT_AGAIN_MS = 60 * 60 * 1000;   // after a reboot that did not help
 constexpr uint32_t STANDBY_HOLD_MS = 60 * 1000;        // standby this long before a reboot
 constexpr uint32_t RETRY_MIN_MS = 5000, RETRY_MAX_MS = 60000;
-constexpr uint32_t ATTEMPT_MS = 25000;                 // scan + join + DHCP
+constexpr uint32_t ATTEMPT_MS = 20000;                 // scan + join + DHCP
 constexpr uint32_t PROOF_GRACE_MS = 30000;             // a new link gets this long to prove itself
 constexpr uint32_t PROBE_MS = 5000, PROBE_TIMEOUT_MS = 1500;
 constexpr uint32_t BROKER_FRESH_MS = 3 * PROBE_MS;
@@ -130,6 +131,9 @@ bool networkAnswers() {
 }
 
 void attempt(bool restartDriver) {
+  // Let the running poll cycle end; the next one waits until the radio is done.
+  controlHold(true);
+  for (uint32_t t0 = millis(); !controlHeld() && millis() - t0 < 3000;) delay(20);
   outageTries = outageTries + 1;
   WiFi.disconnect(false, false, 1000);
   delay(200);
@@ -158,7 +162,11 @@ void attempt(bool restartDriver) {
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
   uint32_t t0 = millis();
   while (!WiFi.STA.hasIP() && !attemptFailed && millis() - t0 < ATTEMPT_MS) delay(100);
-  if (!WiFi.STA.hasIP()) retryReason = eventReason;
+  if (!WiFi.STA.hasIP()) {
+    retryReason = eventReason;
+    WiFi.disconnect(false, false, 1000);  // radio idle until the next try
+  }
+  controlHold(false);
 }
 
 void linkTask(void *) {
@@ -242,6 +250,9 @@ void linkBegin(const char *hostname) {
   WiFi.setAutoReconnect(false);   // the core gives up on some reasons; linkTask never does
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  // Without a link, modem sleep switches the radio off and on, which disturbs the bus.
+  // net.cpp turns it on once connected.
+  WiFi.setSleep(WIFI_PS_NONE);
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(hostname);
   WiFi.onEvent(
@@ -264,6 +275,7 @@ bool linkLoop() {
   char note[96];
   if (seenLost != lostSeq) {
     seenLost = lostSeq;
+    busSampleGapMaxUs(true);
     snprintf(note, sizeof(note), "wifi: link lost (%s), reconnecting", reasonName(lostReason));
     busMark(note);
   }
@@ -273,8 +285,8 @@ bool linkLoop() {
   }
   if (seenBack != backSeq) {
     seenBack = backSeq;
-    snprintf(note, sizeof(note), "wifi: back after %lu s, %lu tries", (unsigned long)lastOutageS,
-             (unsigned long)outageTries);
+    snprintf(note, sizeof(note), "wifi: back after %lu s, %lu tries, sample gap max %lu us",
+             (unsigned long)lastOutageS, (unsigned long)outageTries, (unsigned long)busSampleGapMaxUs(false));
     busMark(note);
   }
 
